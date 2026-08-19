@@ -219,6 +219,21 @@ class ChapterSplitterTest {
     }
 
     @Test
+    fun `handles empty and blank paragraphs without crashing`() {
+        // isHeading 里的 line.last() 只对非空串有意义。调用方传的是 raw.trim()，空段落和
+        // 纯空白段都会 trim 成空串——这在 TXT 里很常见，不是构造出来的极端输入。
+        // 判空一旦排到 last() 之后，这里抛的是 NoSuchElementException 而不是断言失败。
+        val paragraphs = listOf("", "   ", "第一章 初见", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(listOf("第 1 节", "第一章 初见"), chapters.map { it.title })
+        assertEquals(listOf(0, 2), chapters.map { it.startBlock })
+
+        // 全是空白段时走 fallback 路径，同样不能崩。
+        val blankOnly = ChapterSplitter.split(listOf("", "  "))
+        assertEquals(listOf("第 1 节"), blankOnly.map { it.title })
+    }
+
+    @Test
     fun `empty input yields no chapters`() {
         assertEquals(emptyList<Chapter>(), ChapterSplitter.split(emptyList()))
     }

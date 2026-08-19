@@ -83,6 +83,12 @@ object ChapterSplitter {
     /**
      * 三道通用守卫在模式匹配**之前**统一施加，因此对所有 [HEADING_PATTERNS] 等效生效。
      * 新增模式时不要把守卫写进正则内部——那样会给后来者留下绕过的口子。
+     *
+     * **顺序约束（改动前必读）**：判空必须排在 `line.last()` **之前**。调用方传入的是
+     * `raw.trim()`，空段落和纯空白段（TXT 里都很常见）都会 trim 成空串，此时 `last()` 会抛
+     * `NoSuchElementException` 而不是返回 false——这是崩溃而非误判。把判空移到句末标点守卫
+     * 之后、或把守卫内联回调用处的循环，都会静默重新引入这个崩溃面。该约束由
+     * ChapterSplitterTest 中 `handles empty and blank paragraphs without crashing` 钉住。
      */
     private fun isHeading(line: String): Boolean {
         if (line.isEmpty() || line.length > MAX_HEADING_LENGTH) return false
