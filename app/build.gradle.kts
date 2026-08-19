@@ -68,9 +68,19 @@ configurations.all {
     exclude(group = "androidx.compose.foundation", module = "foundation")
     exclude(group = "androidx.compose.foundation", module = "foundation-android")
     // 全局硬约束：UI 只用 SpatialUI（com.pico.spatial.ui.*）+ PicoTheme。
-    // 这条 exclude 是构建期护栏——没有它，MaterialTheme 会正常补全、编译、打包。
-    // 该 material 由 androidx.compose.ui:ui-tooling 传递引入，且是对 androidx
-    // Compose 1.0.0 编译的，运行时会链到 PICO 的分叉版（NoSuchMethodError 风险）。
-    // 同时挡掉 material-icons-core / material-ripple，已确认当前无人使用。
+    //
+    // **Task 8 实测更正（Task 2 的因果写错了）**：Task 2 说"该 material 由
+    // androidx.compose.ui:ui-tooling 传递引入"。在 Compose 1.10.4 上**不成立**——把下面两条
+    // exclude 全部删掉，`:app` 与 `:book-android` 的 compile/runtime classpath 上依然一个
+    // androidx.compose.material* 都没有。ui-tooling 的 `PreviewActivity_androidKt` 确实**引用**
+    // `material/ScaffoldKt`、`TextKt`、`FloatingActionButtonKt`（app-debug.apk 的 dex 里留着这 5 个
+    // 悬空 type 引用、**0 个 class 定义**），但 ui-tooling 1.10.4 已不再**声明**对 material 的依赖，
+    // 所以它本来就解析不进来。
+    //
+    // 因此这两条是**当前不起作用、但正确的前向护栏**。有效性由正对照实测：在 :book-android 显式写
+    // implementation("androidx.compose.material:material") + material3，带 exclude 时两者都进不了
+    // classpath，去掉 exclude 时两者立刻出现（含 material-ripple 等传递件）。
     exclude(group = "androidx.compose.material")
+    // material3 是**另一个 group**，上面那条精确匹配挡不住它。补齐（Task 2 复审遗留缺口）。
+    exclude(group = "androidx.compose.material3")
 }

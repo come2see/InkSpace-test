@@ -1,0 +1,203 @@
+package tech.illusion.inkspace.book.android
+
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineBreak
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import tech.illusion.inkspace.book.layout.LineBreaker
+import tech.illusion.inkspace.book.layout.Typography
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 用 Compose 的 [TextMeasurer] 提供真实字宽下的断行位置，即 [LineBreaker] 的生产实现。
+ *
+ * ### 与渲染层的一致性
+ *
+ * 断行结果必须与阅读页实际渲染时的断行完全一致，因此二者必须使用**同一份 [TextStyle]**：
+ * 本类的 [textStyle] 是那一份的唯一来源，渲染层（`PageSurface` 的 `BasicText`）必须原样使用它，
+ * 不得另建一个"看起来一样"的 `TextStyle`。`renderPage` 之所以不接受 [Typography] 之外的样式参数，
+ * 原因也在这里——见 [renderPage] 的 KDoc。
+ *
+ * ### [textStyle] 显式钉住的四个字段，哪些是承重的
+ *
+ * [Paginator][tech.illusion.inkspace.book.layout.Paginator] 全程只调用 [lineHeightPx] **一次**，
+ * 把返回值当作每一行的固定高度。Compose 默认让行框由字体度量推导，于是行高会随字体回退变化，
+ * "算的是常量、渲染的是变量"，表现为页底溢出或留白且随内容漂移。
+ *
+ * 下面的"承重/冗余"判定全部来自 androidTest 上的变异对照（把该字段改坏，看是否恰有用例变红），
+ * **不是**从文档推的：
+ *
+ * 1. `lineHeight` —— **承重**。显式给出常量行高，不让字体度量决定行距。
+ * 2. `lineHeightStyle.trim = Trim.None` —— **承重**。删掉它（退回默认的 `Trim.Both`）实测把
+ *    **首行**行距变成 69.0px 而其余行仍是 87.0px，`lineHeightIsConstantAcrossFontFallback` 立刻变红。
+ * 3. `platformStyle = PlatformTextStyle(includeFontPadding = false)` —— **实测冗余，无哨兵**。
+ *    删掉它 11 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
+ *    保留它只为在将来有人改动 `trim` 时不必同时想起这一条，**不要把它当成行高常量性的防线**。
+ * 4. `lineBreak = LineBreak.Simple` —— **实测冗余，无哨兵**。改成 `LineBreak.Paragraph`
+ *    （balanced/strict）或整条删掉都是 11 条全绿。原因是块之间已经用 `\n` 硬断行隔开，
+ *    而 Android 的断行策略只在两个 `\n` 之间生效，所以"单独量一块"与"在整页里量同一块"本来就
+ *    等价，不依赖贪心策略。（策略本身**确实**会改变断点：同一段拉丁文在 460px 宽下 `Simple` 给
+ *    `[20, 40, 58, …]`、`Paragraph` 给 `[16, 31, 50, …]`，只是分页与渲染共用同一份样式，一起变，
+ *    因此测不出差异。）保留它是为了把断点策略钉死，免得分叉版将来改了默认值。
+ *
+ * ### 行高是常量，但**不等于** `fontSizePx * lineSpacingMultiplier`
+ *
+ * Task 7 的交接清单建议 `lineHeightPx` 直接返回设定的那个常量，理由是"实测行框会随内容变化"。
+ * androidTest（`lineHeightIsConstantAcrossFontFallback`）实测的结论分两半：
+ *
+ * - **常量性成立。** 中英混排 + 数字 + 半角标点的 33 行文本上，`getLineTop(i+1) - getLineTop(i)`
+ *   全部相等。所以"实测值会随内容变化"这一半在钉住上面四个字段之后**不成立**，用实测值是安全的。
+ * - **但平台把行高向上量化到整像素。** 设定 48 × 1.8 = 86.4px 时，实测逐行间距恒为 **87.0px**。
+ *
+ * 于是 `lineHeightPx` 返回**实测的那个常量**（按 [Typography] 缓存），而不是算术值。若返回 86.4，
+ * 分页按 86.4 估算容量、渲染按 87.0 实际排版，每行少算 0.6px：一页 12 行就少算 7px，页面稍紧时
+ * 末行被裁掉一截。方向是错的那一边（估得比实际小 ⇒ 溢出），所以必须用实测值。
+ *
+ * 打破循环：[textStyle] 用的是**算术值** [configuredLineHeightPx]（它是"我们要求平台做到的行高"），
+ * [lineHeightPx] 才是"平台实际做到的行高"。两者不可互换。
+ *
+ * ### 病态 [Typography] 的兜底在这里，不在 Paginator
+ *
+ * `Paginator` 兜了 `lineHeightPx`/宽/高/段间距，但**没有兜 [Typography.fontSizePx]**——按契约那是
+ * [LineBreaker] 实现方的责任。这里必须兜，因为 Compose 的 `ParagraphStyle` 会对负数/NaN 行高
+ * 抛 `IllegalStateException`（"lineHeight can't be negative"），首帧或设置页给出一个 NaN 就直接
+ * 崩在阅读页上。因此 [safeFontSizePx] 与 [configuredLineHeightPx] 把非有限值与负值收敛成 `0f`。
+ * 两处兜底**各自都是承重的**（`degenerateTypographyDoesNotCrash` 的不同循环迭代分别打红它们：
+ * 单删字号兜底 → `lineHeight can't be negative (-21.599998)`；单删行距倍数兜底 →
+ * `lineHeight can't be negative (-24.0)`。注意是同一条用例的两个迭代，不是两条用例）。
+ * `safeMaxWidth` 的宽度 clamp 同样承重：删掉它，`width = 0f` / `NaN` 会让 `Constraints` 抛
+ * `IllegalArgumentException: maxWidth must be >= than minWidth`。
+ */
+class ComposeLineBreaker(
+    private val measurer: TextMeasurer,
+    private val density: Density,
+) : LineBreaker {
+
+    /**
+     * 分页与渲染共用的那一份样式。渲染层必须原样使用它（`BasicText(style = ...)`）。
+     *
+     * 只钉住与"行的几何"有关的字段；颜色、字重、字族由调用方在此基础上 `copy`。
+     * **注意**：`copy` 时不要改动 `fontSize` / `lineHeight` / `lineHeightStyle` / `platformStyle` /
+     * `lineBreak`，改了就等于改了断行，分页结果随即失效。
+     */
+    fun textStyle(typography: Typography): TextStyle = TextStyle(
+        fontSize = with(density) { safeFontSizePx(typography).toSp() },
+        lineHeight = with(density) { configuredLineHeightPx(typography).toSp() },
+        lineHeightStyle = LineHeightStyle(
+            alignment = LineHeightStyle.Alignment.Proportional,
+            trim = LineHeightStyle.Trim.None,
+        ),
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineBreak = LineBreak.Simple,
+    )
+
+    /**
+     * 见 [LineBreaker.breakLines] 的契约。三处实现细节值得单独说明：
+     *
+     * - **`getLineEnd(i)` 用默认重载（`visibleEnd = false`）**，它**包含**行尾换行符，正是本模块
+     *   契约要求的口径。误用 `visibleEnd = true` 会把 `\n` 从"上一行的末尾"挪到"下一行的开头"：
+     *   不产生缝隙、不报错、铺满不变式照样成立，只表现为持久化锚点整体漂移一个字符。
+     * - **不对返回值做 clamp。** 契约第 4 条（元素落在 `0..text.length`）由 androidTest 断言，而不是
+     *   在这里静默修正——clamp 会把"平台给了越界值"这种真问题压成"内容被静默丢一段"。渲染层
+     *   [renderPage] 自己做了安全 `substring`，所以越界不会导致崩溃。
+     * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 11 条用例全绿：真实 Compose 的
+     *   末行 end 恒等于 `text.length`（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已在 8 个
+     *   fixture × 4 个宽度上验证）。留着只为兜住"将来某个 overflow/maxLines 组合导致截断"。
+     */
+    override fun breakLines(
+        text: String,
+        typography: Typography,
+        maxWidthPx: Float,
+    ): List<Int> {
+        if (text.isEmpty()) return listOf(0)
+        val result = measurer.measure(
+            text = text,
+            style = textStyle(typography),
+            // 显式给出，避免分叉版的默认值与官方不同：截断会让末行 end < text.length，
+            // 于是契约第 1 条的保险把"被截掉的一大段"塞进最后一行，页面静默错乱。
+            overflow = TextOverflow.Clip,
+            softWrap = true,
+            maxLines = Int.MAX_VALUE,
+            constraints = Constraints(maxWidth = safeMaxWidth(maxWidthPx)),
+            // layoutDirection 刻意不传：用 measurer 自己的默认值，也就是生产环境的
+            // LocalLayoutDirection，将来支持 RTL 书时不需要改这里。
+            // density 则显式传本类持有的那一份：Typography 全部是 px，px↔sp 的换算必须与
+            // 测量时用的 density 完全一致，否则字号会被缩放。
+            density = density,
+        )
+        val ends = ArrayList<Int>(result.lineCount + 1)
+        for (i in 0 until result.lineCount) ends += result.getLineEnd(i)
+        if (ends.isEmpty() || ends.last() != text.length) ends += text.length
+        return ends
+    }
+
+    /**
+     * 见 [LineBreaker.lineHeightPx]。返回**平台实际排出的**逐行间距，不是算术值——理由与实测数据见
+     * 类 KDoc「行高是常量，但不等于 fontSizePx × lineSpacingMultiplier」一节。
+     *
+     * 按 [Typography] 缓存：[Paginator][tech.illusion.inkspace.book.layout.Paginator] 每次分页只调用
+     * 一次，但每章都会分页，没有缓存就是每章一次多余的 `measure`。[Typography] 是 data class，
+     * `fontFamilyId` 参与 hash，换字体会自然换 key。
+     */
+    override fun lineHeightPx(typography: Typography): Float =
+        measuredLineHeights.getOrPut(typography) { measureLineHeight(typography) }
+
+    /**
+     * 用一个两行探针实测逐行间距。探针用 `\n` 硬断行而不是靠宽度折行——两者给出的间距相同
+     * （`lineHeightProbeAgreesWithWrappedText` 用例把这一点钉住了），而硬断行不需要挑一个"一定会
+     * 折行"的宽度。
+     *
+     * 兜底：探针给出非有限或非正值时退回算术值。病态 [Typography]（0 字号等）会走到这里，
+     * 而 `Paginator` 自己还有一层 `coerceAtLeast(1f)` 的正下限。
+     */
+    private fun measureLineHeight(typography: Typography): Float {
+        val configured = configuredLineHeightPx(typography)
+        val layout = measurer.measure(
+            text = LINE_HEIGHT_PROBE,
+            style = textStyle(typography),
+            constraints = Constraints(maxWidth = MAX_CONSTRAINT_WIDTH_PX),
+            density = density,
+        )
+        if (layout.lineCount < 2) return configured
+        val delta = layout.getLineTop(1) - layout.getLineTop(0)
+        return if (delta.isFinite() && delta > 0f) delta else configured
+    }
+
+    /** "我们要求平台做到的行高"，即 [textStyle] 里写进 `lineHeight` 的那个值。 */
+    private fun configuredLineHeightPx(typography: Typography): Float {
+        val multiplier = typography.lineSpacingMultiplier
+            .let { if (it.isFinite()) it.coerceAtLeast(0f) else 0f }
+        return safeFontSizePx(typography) * multiplier
+    }
+
+    /** 非有限或负字号收敛为 `0f`：Compose 会对负/NaN 行高抛异常，详见类 KDoc。 */
+    private fun safeFontSizePx(typography: Typography): Float =
+        typography.fontSizePx.let { if (it.isFinite()) it.coerceAtLeast(0f) else 0f }
+
+    /**
+     * 实测行高缓存。用并发 Map 而不是普通 HashMap：分页可能在后台协程里跑（换字号时不该卡主线程），
+     * 而同一个 [ComposeLineBreaker] 会被主线程的 `textStyle` 同时访问。
+     */
+    private val measuredLineHeights = ConcurrentHashMap<Typography, Float>()
+
+    private companion object {
+        /** 两行探针。内容无关（行高常量性已实测），只要能断出两行。 */
+        const val LINE_HEIGHT_PROBE = "字\n字"
+
+        /**
+         * `Constraints` 的宽度是位打包的，过大的值会抛 `IllegalArgumentException`。
+         * 正常路径进不来（`Paginator` 已挡掉非有限与 <= 0 的视口宽），这层只防"直接调用
+         * [breakLines] 的调用方"把整个阅读页拖崩。65536 px 远超任何真实排版宽度。
+         */
+        const val MAX_CONSTRAINT_WIDTH_PX = 1 shl 16
+
+        fun safeMaxWidth(maxWidthPx: Float): Int {
+            if (!maxWidthPx.isFinite()) return MAX_CONSTRAINT_WIDTH_PX
+            return maxWidthPx.toInt().coerceIn(1, MAX_CONSTRAINT_WIDTH_PX)
+        }
+    }
+}
