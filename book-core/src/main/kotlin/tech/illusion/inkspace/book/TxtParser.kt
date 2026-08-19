@@ -44,16 +44,15 @@ class TxtParser(
      * 只看内容判断是不是纯文本。**不看大小**：超限文件依然是文本，让这里返回 false
      * 会把它推进"格式不支持"的分支，用户看到的失败原因就成了假的。拒收与可读理由
      * 由 [parseMeta] / [parse] 抛 [BookTooLargeException] 给出。
+     *
+     * 判据本体见 [looksLikeText]。
      */
     override fun sniff(file: File): Boolean {
         if (!file.isFile || file.length() == 0L) return false
         // 必须用 readBytesUpTo 而不是单次 read(buf)：单次 read 允许短读，缓冲区尾部
-        // 残留的填充 0 会被下面当成 NUL 计入比例，可能把正常文本误判成二进制。
-        val head = file.readBytesUpTo(sniffBytes)
-        if (head.isEmpty()) return false
-        // NUL 字节密集出现是二进制的强信号；UTF-16 文本也含 NUL，故按比例而非有无判断
-        val nulRatio = head.count { it == 0.toByte() }.toFloat() / head.size
-        return nulRatio < 0.3f
+        // 残留的填充 0 会被 looksLikeText 当成 NUL 计入比例（既进分子又留在分母，
+        // 双重放大），可能把正常文本误判成二进制。copyOf(read) 把两个问题一起解决。
+        return looksLikeText(file.readBytesUpTo(sniffBytes))
     }
 
     /**
@@ -147,4 +146,76 @@ class TxtParser(
         }
         if (read == size) buf else buf.copyOf(read)
     }
+}
+
+/** NUL 密度超过这个比例即判为二进制。字节口径与码元口径共用同一个阈值。 */
+private const val NUL_RATIO_THRESHOLD = 0.3f
+
+/**
+ * "这段文件头看起来像文本吗"——[TxtParser.sniff] 的判据本体，独立出来只为可测：
+ * 短读截断语义、UTF-16 分支、以及下面明说的假阳性局限，都能直接喂字节数组验证，
+ * 不必去构造真实文件（有些形态本地根本构造不出来）。
+ *
+ * **判据**：NUL 密度超过 [NUL_RATIO_THRESHOLD] 即判为二进制。但"一个 NUL"的口径分两种：
+ *
+ * - **带 UTF-16 BOM（`FF FE` / `FE FF`）时按 16 位码元统计**，只有 `0x0000` 码元才算。
+ *   UTF-16 的每个 ASCII 字符自带一个 `0x00` 字节，按字节统计会得到约 0.5 的比例，
+ *   把完全合法的文本判成二进制。实测：带 BOM 的英文 UTF-16 字节口径比例 0.497，
+ *   夹半角标点/数字/英文的短中文 UTF-16 高达 0.43——**中文书同样会踩**，只要开头有
+ *   英文书名页、译者说明、下载站 URL 或版权声明（sniff 只看前 4096 字节 ≈ 2048 个
+ *   UTF-16 字符），整本书就会被拒。而 `CharsetDetector` 明确支持带 BOM 的 UTF-16
+ *   并能正确解码，`TxtParser.parse` 也能正确产出块流——不修就是 sniff 单方面撤销了
+ *   Task 4 已用专门用例钉住的编码支持契约。
+ *
+ *   以 **BOM** 而不是启发式作为切换开关是有意的：`CharsetDetector` 恰好也只认带 BOM
+ *   的 UTF-16（无 BOM 的一律回落 UTF-8，见其 KDoc 里那段"不猜"的论证）。两者用同一个
+ *   开关，sniff 放行的范围就与探测器解得开的范围严格对齐，不会各自漂移。
+ *
+ * - **其余情况按字节统计**，与最初的判据一致。
+ *
+ * **已知局限（假阳性）**：本判据只能挡住 NUL 密集的二进制，挡不住 ASCII 密集的容器
+ * 格式——实测 PDF 与 JPEG 的文件头都会被判成文本，改名成 `.txt` 就会被当书解析成一堆
+ * 乱码段落。这是**当前已知且刻意保留**的状态，由测试
+ * `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and JPEG for text` 钉住。
+ * 不在此时加"不可解码字节比例"之类的新判据，原因是 M1 的实际调用路径按扩展名筛 `.txt`
+ * 后直接 `parse`，根本不经过 sniff；真正依赖 sniff 挡住误选文件的是 M2 的导入通道，
+ * 届时才有真实场景来检验判据。
+ *
+ * 另一处对称的假阳性：伪 BOM。二进制文件若恰好以 `FF FE` 开头就会走码元分支，NUL 只在
+ * 奇数偏移出现的对抗性构造能绕过统计。真实二进制的零填充是对齐的，仍会被抓住
+ * （由 `sniff rejects binary that merely starts with a UTF-16 BOM` 钉住），但这条不是
+ * 密码学意义上的防线。
+ */
+internal fun looksLikeText(head: ByteArray): Boolean {
+    if (head.isEmpty()) return false
+
+    if (hasUtf16Bom(head)) {
+        // BOM 之后的完整 16 位码元；奇数尾字节不足一个码元，忽略。
+        val units = (head.size - 2) / 2
+        // 只有 BOM、没有正文：一个合法的空 UTF-16 文本文件。
+        if (units == 0) return true
+        var nul = 0
+        for (i in 0 until units) {
+            // 刻意不叫 hi/lo：哪个字节是高位取决于字节序（LE 下 b0 是低位，BE 下 b0 是高位）。
+            // 两个条件都要判——只判其中一个会退化成"半个字节序"的判据：只判 b0 时，
+            // BE 的 ASCII 文本（b0 恒为 0x00）会被整段算成 NUL 而被拒。
+            val b0 = head[2 + i * 2]
+            val b1 = head[2 + i * 2 + 1]
+            // 而"两个字节都为 0"这个条件本身与字节序无关：0x0000 码元在 LE 和 BE 下
+            // 都是两个 0 字节，故 LE/BE 共用此分支，无需区分。
+            if (b0 == 0.toByte() && b1 == 0.toByte()) nul++
+        }
+        return nul.toFloat() / units < NUL_RATIO_THRESHOLD
+    }
+
+    val nulRatio = head.count { it == 0.toByte() }.toFloat() / head.size
+    return nulRatio < NUL_RATIO_THRESHOLD
+}
+
+private fun hasUtf16Bom(head: ByteArray): Boolean {
+    if (head.size < 2) return false
+    val b0 = head[0]
+    val b1 = head[1]
+    return (b0 == 0xFF.toByte() && b1 == 0xFE.toByte()) || // UTF-16LE
+        (b0 == 0xFE.toByte() && b1 == 0xFF.toByte()) // UTF-16BE
 }

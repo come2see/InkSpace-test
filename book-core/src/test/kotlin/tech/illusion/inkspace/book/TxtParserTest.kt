@@ -7,6 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FileNotFoundException
 import java.nio.charset.Charset
 
 class TxtParserTest {
@@ -224,5 +225,190 @@ class TxtParserTest {
         val tight = TxtParser(maxFileSizeBytes = 1L)
 
         assertTrue(tight.sniff(file))
+    }
+
+    // ---- sniff 的 UTF-16 侧 ---------------------------------------------------
+
+    private val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
+    private val utf16BeBom = byteArrayOf(0xFE.toByte(), 0xFF.toByte())
+
+    /**
+     * UTF-16 的每个 ASCII 字符自带一个 `0x00` 字节，**按字节统计**这段英文的 NUL 比例是
+     * 0.482——远超 0.3 阈值，会被判成二进制。而 `CharsetDetector` 明确支持带 BOM 的
+     * UTF-16 且能正确解码：sniff 若拒收，就是单方面撤销了 Task 4 用
+     * `detects UTF-16LE with BOM` 钉住的编码支持契约，上层会给出假的"格式不支持"。
+     *
+     * 第二条断言钉住"**BOM 才是开关**"：同样的字节去掉 BOM 就该被拒。这与
+     * `CharsetDetector` 只认带 BOM 的 UTF-16（无 BOM 一律回落 UTF-8，见其 KDoc 里
+     * 那段"不猜"的论证）严格对齐——sniff 放行的范围不该超出探测器解得开的范围。
+     */
+    @Test
+    fun `sniff accepts BOM-marked UTF-16LE text even when it is pure ASCII`() {
+        val body = "Chapter 1\n\nOnce upon a time".toByteArray(Charsets.UTF_16LE)
+
+        assertTrue(looksLikeText(utf16LeBom + body))
+        assertEquals(false, looksLikeText(body))
+    }
+
+    /** UTF-16BE 同理：`0x0000` 码元在两种字节序下都是两个 0 字节，故共用同一分支。 */
+    @Test
+    fun `sniff accepts BOM-marked UTF-16BE text even when it is pure ASCII`() {
+        val body = "Chapter 1\n\nOnce upon a time".toByteArray(Charsets.UTF_16BE)
+
+        assertTrue(looksLikeText(utf16BeBom + body))
+        assertEquals(false, looksLikeText(body))
+    }
+
+    /**
+     * **中文书同样会踩这个坑**，这不是"西文书"的边角问题：sniff 只看前 4096 字节
+     * （≈2048 个 UTF-16 字符），一本中文 UTF-16 小说只要开头有英文书名、下载站 URL、
+     * 译者说明或版权声明，头部就是 ASCII 密集的——这段实测按字节统计比例 0.406，
+     * 整本书会被拒。
+     *
+     * 走完整的 `sniff(file)` 而不是只调 [looksLikeText]，并且同时断言 `parse` 能正确
+     * 产出块流与章节：矛盾的要害正在这里——parse 一直是对的，只有 sniff 在说它不是书。
+     */
+    @Test
+    fun `sniff accepts a chinese UTF-16 book whose head is ASCII heavy`() {
+        val text = "The Water Margin\nhttp://www.example-download.com/book/12345\n\n" +
+            "第一章 风雪山神庙\n\n林冲提着花枪。"
+        val file = temp.newFile("utf16-cn.txt")
+        file.writeBytes(utf16LeBom + text.toByteArray(Charsets.UTF_16LE))
+
+        assertTrue(parser.sniff(file))
+
+        // parse 侧本来就是对的，这几条断言是为了让"sniff 与 parse 自相矛盾"这件事
+        // 一旦复发就立刻可见。
+        //
+        // 注意书名与 URL 之间只有**单个**换行，空行模式下它们属于同一段，所以正文首段
+        // 是这两行的合并体、第一章落在块 1（不是块 2）。ChapterSplitter 会为首章之前的
+        // 内容补一个 "第 1 节"，因此目录共两条。
+        val book = parser.parse(file)
+        assertEquals(3, book.blocks.size)
+        assertEquals("The Water Margin\nhttp://www.example-download.com/book/12345", book.blocks[0].text)
+        assertEquals("第一章 风雪山神庙", book.blocks[1].text)
+        assertEquals(listOf(0, 1), book.chapters.map { it.startBlock })
+        assertEquals("第一章 风雪山神庙", book.chapters[1].title)
+    }
+
+    /**
+     * 码元口径不能变成"以 `FF FE` 开头就免检"。真实二进制的零填充是按 2 字节对齐的，
+     * 因此 `0x0000` 码元统计照样抓得住（这段实测码元比例 0.5）。
+     *
+     * 能力边界说清楚：NUL 只出现在**奇数偏移**的对抗性构造能绕过码元统计。这条判据
+     * 是防误选、不是防伪造。
+     */
+    @Test
+    fun `sniff rejects binary that merely starts with a UTF-16 BOM`() {
+        val padded = ByteArray(60) { i -> if (i % 4 < 2) 0 else (i % 4).toByte() }
+
+        assertEquals(false, looksLikeText(utf16LeBom + padded))
+    }
+
+    /**
+     * **已知局限，不是期望行为。** NUL 密度判据只挡得住 NUL 密集的二进制，挡不住
+     * PDF/JPEG 这类 ASCII 密集的容器格式（实测 PDF 头 NUL 比例 0.000、JPEG JFIF 头
+     * 0.141，都低于 0.3 阈值）。改名成 `.txt` 的 PDF/JPEG 会被判定成书，然后解析成
+     * 一堆乱码段落。
+     *
+     * 本轮**刻意不升级判据**：M1 的实际调用路径按扩展名筛 `.txt` 后直接 `parse`，
+     * 根本不经过 sniff；真正依赖 sniff 挡住误选文件的是 M2 的导入通道，届时才有真实
+     * 场景来检验"不可解码字节比例"这类更强的判据。现在加一个未经真实场景检验的判据，
+     * 属于本项目已经两次裁掉的那类投机复杂度。
+     *
+     * 因此这条用例钉住的是**现状**：将来谁升级判据，这里会变红——那时请连同这段注释
+     * 一起改，而不是把断言调宽松。
+     */
+    @Test
+    fun `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and JPEG for text`() {
+        val pdfHead = ("%PDF-1.7\n%âãÏÓ\n1 0 obj\n" +
+            "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+            .toByteArray(Charsets.ISO_8859_1)
+        val jpegHead = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10,
+            0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x48,
+            0x00, 0x48, 0x00, 0x00, 0xFF.toByte(), 0xDB.toByte(), 0x00, 0x43,
+            0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+            0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C,
+            0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+            0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D,
+            0x1A, 0x1C, 0x1C, 0x20, 0x24, 0x2E, 0x27, 0x20,
+        )
+
+        assertTrue("PDF 头当前会被误判为文本", looksLikeText(pdfHead))
+        assertTrue("JPEG 头当前会被误判为文本", looksLikeText(jpegHead))
+    }
+
+    /**
+     * 短读语义。`readBytesUpTo` 在读到的字节少于缓冲区时做 `copyOf(read)` 截断，
+     * 因为尾部残留的填充 `0` 会**既进分子又留在分母**，双重放大 NUL 比例，
+     * 把正常文本判成二进制。这里直接喂两个数组把这个语义钉在判据层：
+     * 截断后的真实内容是文本，未截断的零填充版本不是。
+     *
+     * （`readBytesUpTo` 自身的短读分支在本地常规文件上不可达——`read(4096)` 稳定
+     * 返回 4096——所以只能在这一层验证语义，不能端到端验证。）
+     */
+    @Test
+    fun `looksLikeText judges only the bytes actually read`() {
+        val real = "普通文本内容".toByteArray(Charsets.UTF_8)
+
+        assertTrue(looksLikeText(real))
+        assertEquals(false, looksLikeText(real.copyOf(4096)))
+    }
+
+    /**
+     * 空输入判 false。`sniff` 自己会先挡掉空文件，所以这条在当前调用链上不可达——但
+     * [looksLikeText] 是 `internal` 的独立判据，比例式 `0 / 0` 会算出 `NaN`，而
+     * `NaN < 0.3f` 是 `false`……**恰好**得到正确答案。靠巧合成立的行为必须钉住，
+     * 否则将来把判据换成 `>=` 方向就会静默变成"空文件是文本"。
+     */
+    @Test
+    fun `looksLikeText rejects empty input`() {
+        assertEquals(false, looksLikeText(ByteArray(0)))
+    }
+
+    /**
+     * `sniff` 的两道前置门：空文件与非常规文件（目录）都不是书。此前零覆盖——
+     * 变异对照里删掉这一整行没有任何用例变红。
+     */
+    @Test
+    fun `sniff rejects empty files and directories`() {
+        assertEquals(false, parser.sniff(temp.newFile("empty-sniff.txt")))
+        assertEquals(false, parser.sniff(temp.newFolder("a-folder")))
+    }
+
+    // ---- 换行与缺失文件 -------------------------------------------------------
+
+    /**
+     * `splitParagraphs` 第一行专门做 `\r\n` / `\r` 归一，而 Windows 换行是中文网络小说
+     * TXT 的主流形态，此前没有一条用例走这条路径。归一若失效，段落尾部会挂着 `\r`：
+     * 排版上看不出来，但章节正则 `.*$` 之后的 `matches` 仍能过，`Chapter.title` 里
+     * 却带着控制字符，目录显示会出问题。
+     */
+    @Test
+    fun `normalizes CRLF and lone CR line endings`() {
+        // `\r\n\r\n` 与 `\r\r` 都是段分隔；末尾的单个 `\r\n` 是**段内**换行。
+        val file = writeTxt("crlf.txt", "第一章 甲\r\n\r\n正文一\r\r正文二\r\n\r\n正文三\r\n正文四")
+
+        val book = parser.parse(file)
+        assertEquals(
+            listOf("第一章 甲", "正文一", "正文二", "正文三\n正文四"),
+            book.blocks.map { it.text },
+        )
+        // 归一必须彻底：任何块里残留 `\r` 都会变成排版看不见、字符数却算进锚点的脏字符。
+        assertEquals(false, book.blocks.any { it.text.contains('\r') })
+        assertEquals("第一章 甲", book.chapters[0].title)
+    }
+
+    /**
+     * 文件不存在时 `length()` 返回 0，大小守卫（`>` 上限）放行，随后 `readBytes()` 抛
+     * `FileNotFoundException`。这是正确行为，但守卫就在它前面一句——将来谁把守卫改成
+     * "顺手校验文件可读性"，就会把"文件找不到"错报成"书太大"。这条用例守的是这个。
+     */
+    @Test
+    fun `parse throws FileNotFoundException for a missing file rather than BookTooLargeException`() {
+        val missing = File(temp.root, "not-there.txt")
+
+        assertThrows(FileNotFoundException::class.java) { parser.parse(missing) }
     }
 }
