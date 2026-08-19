@@ -41,6 +41,9 @@ android {
 }
 
 dependencies {
+    implementation(project(":book-core"))
+    implementation(project(":book-android"))
+    implementation(project(":data"))
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.spatial.bom))
     implementation(libs.spatial.core)

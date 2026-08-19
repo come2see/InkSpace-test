@@ -30,3 +30,6 @@ dependencyResolutionManagement {
 rootProject.name = "InkSpace"
 
 include(":app")
+include(":book-core")
+include(":book-android")
+include(":data")
