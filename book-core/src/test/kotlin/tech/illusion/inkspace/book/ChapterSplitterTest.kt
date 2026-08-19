@@ -74,12 +74,74 @@ class ChapterSplitterTest {
     }
 
     @Test
+    fun `splits on unnumbered headings with bracket suffixes`() {
+        // 「楔子（上）」在中文 TXT 里比「楔子·雪夜」更常见。左括号必须算分隔符。
+        val paragraphs = listOf(
+            "楔子（上）", "正文",
+            "序章（一）", "正文",
+            "尾声（完）", "正文",
+            "后记（代序）", "正文",
+            "番外（一）雪夜", "正文",
+            "序章(一)", "正文",
+            "楔子[上]", "正文",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(
+            listOf("楔子（上）", "序章（一）", "尾声（完）", "后记（代序）", "番外（一）雪夜", "序章(一)", "楔子[上]"),
+            chapters.map { it.title },
+        )
+        assertEquals(listOf(0, 2, 4, 6, 8, 10, 12), chapters.map { it.startBlock })
+    }
+
+    @Test
+    fun `does not treat a sentence ending paragraph as a heading`() {
+        // 无编号标题词都是常用词，分隔符规则挡不住「序言、」「前言：」这类正文开头。
+        // 真实章节标题几乎不会以句号结尾，这道守卫对三条模式一律生效。
+        val paragraphs = listOf(
+            "序言、后记都写好了。",
+            "前言：他这样说。",
+            "尾声、高潮、结局。",
+            "终章 已经不远了，他想。",
+            "第三章 我还没写完呢。",
+            "第两三节课后。",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    @Test
+    fun `keeps chapter titles ending with question or exclamation marks`() {
+        // 句末标点守卫刻意不收 ！？…：中文标题以问号/叹号/省略号结尾是真实写法，
+        // 收进去会让整章从目录消失，而目录空洞比多一条假条目更糟（见 `两` 漏切的判断）。
+        val paragraphs = listOf(
+            "第三章 谁在敲门？", "正文",
+            "第五章 快跑！", "正文",
+            "第一章 未完待续……", "正文",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(
+            listOf("第三章 谁在敲门？", "第五章 快跑！", "第一章 未完待续……"),
+            chapters.map { it.title },
+        )
+    }
+
+    @Test
+    fun `keeps english headings ending with a period`() {
+        // 同理，半角 `.` 不进句末标点守卫——`Chapter 1.` 是常见英文标题写法。
+        val paragraphs = listOf("Chapter 1.", "body", "Chapter 2.", "body")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(listOf("Chapter 1.", "Chapter 2."), chapters.map { it.title })
+    }
+
+    @Test
     fun `does not treat body text containing 序言 as a heading`() {
-        // 无编号标题词都是正文里的常用词。第二段以「序言」开头且很短，两道通用守卫都放行，
-        // 只有"后缀必须由分隔符引出"这条规则能拦下它。
+        // 无编号标题词都是正文里的常用词。第二段以「序言」开头、够短、且**不以句末标点结尾**，
+        // 三道通用守卫全部放行，只有"后缀必须由分隔符引出"这条规则能拦下它。
+        // 结尾刻意不用句号：否则句末标点守卫会抢先拦截，这条用例就测不到分隔符规则了。
         val paragraphs = listOf(
             "他在序言里写道，这本书献给母亲。",
-            "序言里写道，这本书是献给母亲的。",
+            "序言里写道，这本书是献给母亲的",
         )
         val chapters = ChapterSplitter.split(paragraphs)
         assertEquals(1, chapters.size)
@@ -88,9 +150,10 @@ class ChapterSplitterTest {
 
     @Test
     fun `does not treat a long paragraph starting with 第一章 as a heading`() {
-        // 只违反长度守卫：以「第一章」开头，^ 锚点会命中，靠 MAX_HEADING_LENGTH 拦下。
+        // 只违反长度守卫：以「第一章」开头（^ 锚点命中）、不以句末标点结尾（句末守卫放行），
+        // 只剩 MAX_HEADING_LENGTH 能拦下它。结尾刻意不用句号，理由同上一条。
         val paragraphs = listOf(
-            "第一章的内容其实是从这里才真正开始展开的，作者用了很长的篇幅来铺陈那个雪夜。",
+            "第一章的内容其实是从这里才真正开始展开的，作者用了很长的篇幅来铺陈那个雪夜",
             "正文",
         )
         val chapters = ChapterSplitter.split(paragraphs)
