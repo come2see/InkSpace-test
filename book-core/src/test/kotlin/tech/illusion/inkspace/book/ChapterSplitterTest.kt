@@ -1,6 +1,7 @@
 package tech.illusion.inkspace.book
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChapterSplitterTest {
@@ -44,6 +45,69 @@ class ChapterSplitterTest {
     }
 
     @Test
+    fun `splits on 两 as a chapter numeral`() {
+        // 「第两百…章」是网文高频写法。漏掉 `两` 会让 200~299 那一段整段漏切，
+        // 目录出现一个大洞而其余章节正常，比完全切不出来更难排查。繁体 `兩` 同理。
+        val paragraphs = listOf("第两百三十五章 决战", "正文", "第兩百三十六章 收场", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(2, chapters.size)
+        assertEquals("第两百三十五章 决战", chapters[0].title)
+        assertEquals("第兩百三十六章 收场", chapters[1].title)
+        assertEquals(2, chapters[1].startBlock)
+    }
+
+    @Test
+    fun `splits on unnumbered headings like 楔子 序章 番外 后记`() {
+        val paragraphs = listOf(
+            "楔子", "正文",
+            "序章", "正文",
+            "第一章 开始", "正文",
+            "番外一·雪夜", "正文",
+            "后记", "正文",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(
+            listOf("楔子", "序章", "第一章 开始", "番外一·雪夜", "后记"),
+            chapters.map { it.title },
+        )
+        assertEquals(listOf(0, 2, 4, 6, 8), chapters.map { it.startBlock })
+    }
+
+    @Test
+    fun `does not treat body text containing 序言 as a heading`() {
+        // 无编号标题词都是正文里的常用词。第二段以「序言」开头且很短，两道通用守卫都放行，
+        // 只有"后缀必须由分隔符引出"这条规则能拦下它。
+        val paragraphs = listOf(
+            "他在序言里写道，这本书献给母亲。",
+            "序言里写道，这本书是献给母亲的。",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    @Test
+    fun `does not treat a long paragraph starting with 第一章 as a heading`() {
+        // 只违反长度守卫：以「第一章」开头，^ 锚点会命中，靠 MAX_HEADING_LENGTH 拦下。
+        val paragraphs = listOf(
+            "第一章的内容其实是从这里才真正开始展开的，作者用了很长的篇幅来铺陈那个雪夜。",
+            "正文",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    @Test
+    fun `does not treat a short mid-paragraph mention of 第一章 as a heading`() {
+        // 只违反独占一段守卫：远短于 MAX_HEADING_LENGTH，长度守卫放行，靠 ^ 锚点拦下。
+        val paragraphs = listOf("他说第一章很好", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    @Test
     fun `does not treat a long paragraph mentioning 第一章 as a heading`() {
         // 章节标题必须独占一段且足够短，否则正文里提到"第一章"就会被误切
         val paragraphs = listOf(
@@ -72,6 +136,23 @@ class ChapterSplitterTest {
         val chapters = ChapterSplitter.split(paragraphs)
         assertEquals(0, chapters.first().startBlock)
         assertEquals(2, chapters.size)
+    }
+
+    @Test
+    fun `chapters are strictly ascending by startBlock`() {
+        // BookIndex.chapterIndexOf 要求 chapters 按 startBlock 升序且自身不校验，
+        // ChapterSplitter 是生产方之一，有序性责任在这里。这条同时覆盖多种标题模式混排
+        // 与序言 sentinel 插入——"按模式分多趟扫描再拼接"会在这里露馅。
+        val paragraphs = listOf(
+            "作者的话", "序章", "正文", "第一章 开始", "正文", "第二章 继续", "番外一·雪夜", "正文",
+        )
+        val starts = ChapterSplitter.split(paragraphs).map { it.startBlock }
+        assertTrue("用例应产出多个章节，实际 $starts", starts.size >= 4)
+        assertEquals("序言 sentinel 必须落在 0", 0, starts.first())
+        assertTrue(
+            "startBlock 必须严格升序，实际 $starts",
+            starts.zipWithNext().all { (a, b) -> a < b },
+        )
     }
 
     @Test
