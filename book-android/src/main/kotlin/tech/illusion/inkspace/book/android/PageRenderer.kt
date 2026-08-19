@@ -31,12 +31,38 @@ import tech.illusion.inkspace.book.layout.Typography
  * 代价（已知边界，见报告）：
  * - 渲染文本比"块文本的拼接"每个块间界**多一个 `\n` 字符**。渲染偏移 → [tech.illusion.inkspace.book.Anchor]
  *   的映射因此不是简单相加，M3 做选区/划线时必须按下面「偏移映射」一节算。
- * - 无法表达段落级样式（首行缩进、段前距）。需要它们时得改用每块一个 `ParagraphStyle`，届时必须
- *   补上"空 `ParagraphStyle` 区间也产生一行"的实测。
- * - **[Typography.paragraphSpacingPx] 不被渲染。** `Paginator` 为块间距预留了高度，本函数画不出来
- *   （单个 `AnnotatedString` 无法表达段前距）。方向是安全的——预留 > 实绘，只会在页底多出
- *   `(块数 - 1) × paragraphSpacingPx` 的空白，永不溢出——但视觉上段落之间没有间隙。
- *   M1 的取舍见报告的"交接"一节。
+ * - 段落级样式（段首缩进、段前距）**都表达不出来**，而且换用 `ParagraphStyle` 也一样表达不出来
+ *   （见下面两节的实测）。
+ *
+ * ### ⚠️ 调用方契约：[Typography.paragraphSpacingPx] 必须传 `0f`
+ *
+ * **本实现不绘制段间距**，因为单个 [AnnotatedString] 表达不出"段前距"——这不是选 `\n` 连接带来的
+ * 损失：实测解包 `ui-text-android:1.0.5` 逐个 `javap`，`ParagraphStyle` 的字段只有 `textAlign` /
+ * `textDirection` / `lineHeight` / `textIndent` / `platformStyle` / `lineHeightStyle` / `lineBreak` /
+ * `hyphens` / `textMotion`，**根本没有段间距字段**，改成每块一个 `ParagraphStyle` 同样画不出来。
+ *
+ * 而 [tech.illusion.inkspace.book.layout.Paginator] **会**为块间距预留高度。于是
+ * `paragraphSpacingPx > 0` 时"算的 > 画的"，页底出现预留但未绘制的空白：实测 480px 宽、
+ * `paragraphSpacingPx = lineHeightPx = 87` 时，一个 4 行 2 块的页面预留 **435px**、实绘 **348px**，
+ * **白扔整整一行**。虽然方向安全（永不溢出），但可用面积被吃掉。
+ *
+ * 所以 `paragraphSpacingPx` **约定为 0**，让"算的 = 画的"逐像素成立。这条约定由 androidTest 的两条
+ * 用例守着：`renderedHeightEqualsPaginatorReservedHeight`（spacing = 0 时逐像素相等）与
+ * `paragraphSpacingIsReservedButNotRenderedKnownLimitation`（spacing > 0 时实绘 < 预留，把缺口钉成
+ * 可见的、权衡过的事实而不是遗漏）。定义 `defaultTypography` 的 Task 11 必须传 `0f`。
+ *
+ * ### ⚠️ 由此产生的已知缺口：段落边界视觉上不可辨（M1）
+ *
+ * 段间距为 0、又没有段首缩进，于是**末行恰好排满的段落，读者无法判断段落是否结束**。
+ * 两条实测可行的补法都不能由本函数单方面选定，已升级给协调者裁决（见报告 R1-3）：
+ *
+ * 1. **段首缩进走 `TextStyle.textIndent`——已实测不可行。** 缩进按"每个硬断行段的首行"生效，而
+ *    `breakLines` 量整块、本函数量页内片段，跨页续排的片段两边判断相反，
+ *    实测 900px/24px 下 **14 页里 12 页溢出**（分页 13 行 vs 渲染 14 行）。要做对，得把片段再按硬
+ *    断行切块、逐块套 `ParagraphStyle` 并按"是否紧跟 `\n`"决定缩进——那是一次真正的重构。
+ * 2. **块间改用 `"\n\n"` 把段间距画成一个空行——已实测逐像素相等**（9/9 页 预留 == 实绘 == 572px，
+ *    含每页 4 段的多块页面），且**没有**跨页续排问题。代价是要求
+ *    `paragraphSpacingPx == lineHeightPx`（整行粒度的隐式耦合）。
  *
  * ### 行尾 `\n` 会被去掉一个
  *

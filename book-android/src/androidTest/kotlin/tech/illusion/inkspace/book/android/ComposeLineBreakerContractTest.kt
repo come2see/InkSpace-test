@@ -321,6 +321,130 @@ class ComposeLineBreakerContractTest {
         }
     }
 
+    // ---------------------------------------------------------------- 段间距：算的 = 画的
+
+    /**
+     * `Paginator` 为每一页预留的高度是 `行数 × lineHeightPx + (页内块段数 - 1) × paragraphSpacingPx`。
+     * `paragraphSpacingPx = 0` 时，渲染高度必须与预留**逐像素相等**——不是"不超过"，而是相等：
+     * 少一像素说明有内容没画出来，多一像素就是页底溢出。
+     */
+    @Test
+    fun renderedHeightEqualsPaginatorReservedHeight() {
+        val ty = typography(paragraphSpacingPx = 0f)
+        val lineHeight = breaker.lineHeightPx(ty)
+        var multiBlockPages = 0
+        var checked = 0
+        for (width in listOf(180f, 320f, 560f)) {
+            for (height in listOf(200f, 520f)) {
+                val pages = Paginator(breaker)
+                    .paginate(FIXTURE_BLOCKS, FIXTURE_BLOCKS.indices, Viewport(width, height), ty)
+                pages.forEachIndexed { pageIndex, page ->
+                    val reserved = page.lines.size * lineHeight
+                    val rendered = measurer.measure(
+                        text = renderPage(page, FIXTURE_BLOCKS, ty),
+                        style = breaker.textStyle(ty),
+                        constraints = Constraints(maxWidth = width.toInt()),
+                        density = density,
+                    ).size.height
+                    assertEquals(
+                        "viewport=${width}x$height page=$pageIndex：spacing=0 时渲染高必须等于预留高" +
+                            "（行数 ${page.lines.size}，lineHeightPx=$lineHeight）",
+                        reserved,
+                        rendered.toFloat(),
+                        0.001f,
+                    )
+                    checked++
+                    if (blockRunsOf(page) > 1) multiBlockPages++
+                }
+            }
+        }
+        assertTrue("没有检查到任何页面", checked > 10)
+        assertTrue("没有检查到跨块页面，块段计数那一项等于没测", multiBlockPages > 0)
+    }
+
+    /**
+     * **KNOWN LIMITATION（已知缺口，非遗漏）**：`paragraphSpacingPx > 0` 时 `Paginator` 会为块间距
+     * 预留高度，而 `renderPage` 画不出来（单个 `AnnotatedString` 表达不出段前距；实测 `ParagraphStyle`
+     * 里根本没有段间距字段）。于是"预留 > 实绘"，页底出现预留但未绘制的空白。
+     *
+     * 方向是安全的（永不溢出），但可用面积被吃掉。本用例把这个缺口**钉成可见的事实**：一旦将来有人
+     * 让 `renderPage` 真的画出了段间距，这条会变红，提醒他同时删掉这条用例与 `paragraphSpacingPx`
+     * 必须为 0 的调用方契约。
+     */
+    @Test
+    fun paragraphSpacingIsReservedButNotRenderedKnownLimitation() {
+        val lineHeight = breaker.lineHeightPx(typography())
+        val ty = typography(paragraphSpacingPx = lineHeight)
+        val blocks: List<Block> = listOf(Paragraph("甲".repeat(12)), Paragraph("乙".repeat(12)))
+        val pages = Paginator(breaker).paginate(blocks, 0..1, Viewport(480f, 1000f), ty)
+        var sawGap = false
+        pages.forEach { page ->
+            val runs = blockRunsOf(page)
+            val reserved = page.lines.size * lineHeight + (runs - 1) * lineHeight
+            val rendered = measurer.measure(
+                text = renderPage(page, blocks, ty),
+                style = breaker.textStyle(ty),
+                constraints = Constraints(maxWidth = 480),
+                density = density,
+            ).size.height
+            Log.i(TAG, "[KNOWN LIMITATION] runs=$runs 预留=$reserved 实绘=$rendered")
+            if (runs > 1) {
+                assertTrue(
+                    "跨块页面上 spacing 必须表现为'预留 > 实绘'；预留=$reserved 实绘=$rendered",
+                    rendered < reserved,
+                )
+                assertEquals(
+                    "缺口应恰好等于未绘制的那 (runs-1) 份段间距",
+                    (runs - 1) * lineHeight,
+                    reserved - rendered,
+                    0.001f,
+                )
+                sawGap = true
+            }
+        }
+        assertTrue("fixture 没有产生跨块页面，这条 KNOWN LIMITATION 等于没测", sawGap)
+    }
+
+    // ---------------------------------------------------------------- 非整数视口宽
+
+    /**
+     * 生产里 `onSizeChanged` 减掉 dp padding 后几乎必然是非整数，而 `safeMaxWidth` 对宽度做的是
+     * `toInt()` **截断**。这条钉住当前行为：`w` 与 `floor(w)` 给出完全相同的断行，因此调用方必须把
+     * **同一个整数**同时交给 `Paginator` 与 `BasicText`——否则分页在 `floor(w)` 上断行、渲染在 `w` 上
+     * 断行，逐行文本与 `LineBox` 切片错位，锚点与选区随之错。
+     */
+    @Test
+    fun nonIntegerViewportWidthTruncatesConsistently() {
+        val ty = typography()
+        val text = "戊".repeat(30)
+        // 480 与 479 分别能容纳不同的字数，因此 [479.0, 480.0) 区间内的任何值都必须与 479 一致。
+        val at480 = breaker.breakLines(text, ty, 480f)
+        val at479 = breaker.breakLines(text, ty, 479f)
+        assertTrue("fixture 选得不对：479 与 480 必须给出不同断行，否则这条测不出截断", at480 != at479)
+        for (w in listOf(479.0f, 479.1f, 479.5f, 479.9f)) {
+            assertEquals("width=$w 必须与 floor(w)=479 一致（截断，不是四舍五入）", at479, breaker.breakLines(text, ty, w))
+        }
+        for (w in listOf(480.0f, 480.4f, 480.9f)) {
+            assertEquals("width=$w 必须与 floor(w)=480 一致", at480, breaker.breakLines(text, ty, w))
+        }
+        // 端到端：分页与渲染都拿 floor 之后的整数，逐行文本必须对齐。
+        val widthPx = 479.7f
+        val intWidth = widthPx.toInt()
+        val blocks: List<Block> = listOf(FIXTURE_BLOCKS[4])
+        val pages = Paginator(breaker).paginate(blocks, 0..0, Viewport(widthPx, 400f), ty)
+        assertTrue("fixture 应被拆成多页", pages.size > 1)
+        pages.forEach { page ->
+            val rendered = renderPage(page, blocks, ty)
+            val layout = measurer.measure(
+                text = rendered,
+                style = breaker.textStyle(ty),
+                constraints = Constraints(maxWidth = intWidth),
+                density = density,
+            )
+            assertEquals("取整后分页与渲染的行数必须一致", page.lines.size, layout.lineCount)
+        }
+    }
+
     // ---------------------------------------------------------------- 交接 6：fontSizePx 无兜底
 
     @Test
@@ -341,6 +465,10 @@ class ComposeLineBreakerContractTest {
             assertEquals("width=$width", text.length, ends.last())
         }
     }
+
+    /** 页内"连续同块的行"合并后的段数，与 `renderPage` 的分段规则一致。 */
+    private fun blockRunsOf(page: tech.illusion.inkspace.book.layout.Page): Int =
+        page.lines.map { it.blockIndex }.let { b -> b.zipWithNext().count { (x, y) -> x != y } + 1 }
 
     private fun String.debug(): String = replace("\n", "\\n")
 

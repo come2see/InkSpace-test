@@ -69,18 +69,38 @@ configurations.all {
     exclude(group = "androidx.compose.foundation", module = "foundation-android")
     // 全局硬约束：UI 只用 SpatialUI（com.pico.spatial.ui.*）+ PicoTheme。
     //
-    // **Task 8 实测更正（Task 2 的因果写错了）**：Task 2 说"该 material 由
-    // androidx.compose.ui:ui-tooling 传递引入"。在 Compose 1.10.4 上**不成立**——把下面两条
-    // exclude 全部删掉，`:app` 与 `:book-android` 的 compile/runtime classpath 上依然一个
-    // androidx.compose.material* 都没有。ui-tooling 的 `PreviewActivity_androidKt` 确实**引用**
-    // `material/ScaffoldKt`、`TextKt`、`FloatingActionButtonKt`（app-debug.apk 的 dex 里留着这 5 个
-    // 悬空 type 引用、**0 个 class 定义**），但 ui-tooling 1.10.4 已不再**声明**对 material 的依赖，
-    // 所以它本来就解析不进来。
+    // ⚠️ 下面这条 material exclude 是**承重护栏，删掉它 922 个 material 类立刻回到 APK**。
+    // Task 8 实测（双向对照，`:app:dependencies` 不加 -q、变量加引号）：
     //
-    // 因此这两条是**当前不起作用、但正确的前向护栏**。有效性由正对照实测：在 :book-android 显式写
-    // implementation("androidx.compose.material:material") + material3，带 exclude 时两者都进不了
-    // classpath，去掉 exclude 时两者立刻出现（含 material-ripple 等传递件）。
+    //   配置                                    有 exclude   无 exclude
+    //   :app  debugRuntimeClasspath                 0            3     ← material、
+    //                                                                    material-icons-core、
+    //                                                                    material-ripple（均 1.0.0）
+    //   :app  debugCompileClasspath                 0            0
+    //   :book-android debugCompileClasspath         0            0
+    //   :book-android debugRuntimeClasspath         0            0
+    //
+    // 产物层面（解析 app-debug.apk 的 dex class_defs，不是 grep 压缩包）：
+    //   无 exclude → androidx/compose/material/ 有 **922 个 class 定义**（AlertDialogKt、
+    //                ScaffoldKt、TextKt …）；有 exclude → **0 个**。
+    //
+    // 来源链由 `:app:dependencyInsight --configuration debugRuntimeClasspath
+    // --dependency androidx.compose.material:material` 指名，与 Task 2 记录的因果逐字一致：
+    //   androidx.compose.material:material:1.0.0
+    //   \--- androidx.compose.ui:ui-tooling-android:1.10.4
+    //        \--- androidx.compose.ui:ui-tooling:1.10.4
+    //             \--- debugRuntimeClasspath (requested androidx.compose.ui:ui-tooling)
+    //
+    // **但 Task 2 的"理由"有一处要更正**：material 只出现在 **runtime** classpath，
+    // compileClasspath 上是 0（而 ui-tooling 本身在 compileClasspath 上有 28 处）。所以
+    // "IDE 会把 MaterialTheme 当可用符号自动补全"**不成立**——它编译期根本不可见，
+    // 真正的危害是 922 个类白占 APK 体积，且这批类是对 androidx Compose 1.0.0 编译的，
+    // 运行时会链到 PICO 的分叉版（NoSuchMethodError 风险）。
     exclude(group = "androidx.compose.material")
     // material3 是**另一个 group**，上面那条精确匹配挡不住它。补齐（Task 2 复审遗留缺口）。
+    // 与上面那条不同：material3 当前**没有任何传递来源**（有/无 exclude 都是 0），
+    // 属于**前向护栏**——一旦将来有人直接依赖 material3 或某个传递件带进它，这条立刻生效。
+    // 有效性由正对照实测：在 :book-android 显式声明 material3:1.4.0，带 exclude 时进不了
+    // classpath，去掉 exclude 时立刻出现。
     exclude(group = "androidx.compose.material3")
 }

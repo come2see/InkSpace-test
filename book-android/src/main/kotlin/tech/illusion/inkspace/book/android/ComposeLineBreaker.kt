@@ -71,6 +71,18 @@ import java.util.concurrent.ConcurrentHashMap
  * `lineHeight can't be negative (-24.0)`。注意是同一条用例的两个迭代，不是两条用例）。
  * `safeMaxWidth` 的宽度 clamp 同样承重：删掉它，`width = 0f` / `NaN` 会让 `Constraints` 抛
  * `IllegalArgumentException: maxWidth must be >= than minWidth`。
+ *
+ * ### ⚠️ 两条调用方契约
+ *
+ * 1. **[Typography.paragraphSpacingPx] 必须传 `0f`。** 渲染层 [renderPage] 画不出段间距（`ParagraphStyle`
+ *    里根本没有段间距字段，实测），而 `Paginator` 会为它预留高度，于是 `> 0` 时页底出现预留但未绘制的
+ *    空白（实测最坏白扔整整一行）。完整说明与两条哨兵用例见 [renderPage] 的 KDoc。
+ *    **代价是段落边界目前在视觉上不可辨**（既无段间距、也无段首缩进），这是 M1 的已知缺口。
+ * 2. **传给 [breakLines] 的 `maxWidthPx` 与传给 `BasicText` 的宽度约束必须是同一个整数。**
+ *    [safeMaxWidth] 对宽度做的是 `toInt()` **截断**：分页在 `floor(w)` 上断行，而渲染若拿到未截断的
+ *    `w`，两边的断点会错位——不溢出，但逐行文本与 `LineBox` 切片对不上，锚点与选区随之错。
+ *    生产里 `onSizeChanged` 减掉 dp padding 后几乎必然是非整数，所以调用方应**先取整再分叉**给两边。
+ *    当前行为由 `nonIntegerViewportWidthTruncatesConsistently` 钉住。
  */
 class ComposeLineBreaker(
     private val measurer: TextMeasurer,
@@ -80,9 +92,32 @@ class ComposeLineBreaker(
     /**
      * 分页与渲染共用的那一份样式。渲染层必须原样使用它（`BasicText(style = ...)`）。
      *
-     * 只钉住与"行的几何"有关的字段；颜色、字重、字族由调用方在此基础上 `copy`。
-     * **注意**：`copy` 时不要改动 `fontSize` / `lineHeight` / `lineHeightStyle` / `platformStyle` /
-     * `lineBreak`，改了就等于改了断行，分页结果随即失效。
+     * ### `copy` 什么是安全的
+     *
+     * **只有不改变字形推进宽度（advance）的字段可以 `copy`**，实际上就是颜色一类：
+     * `copy(color = …)`、`background`、`textDecoration`、`shadow`。
+     *
+     * **以下字段一律不许 `copy`，改了就等于改了断行、当前分页结果立即失效，必须重新分页**：
+     * `fontSize`、`lineHeight`、`lineHeightStyle`、`platformStyle`、`lineBreak`，
+     * **以及 `fontWeight` 与 `fontFamily`**。后两个特别容易被误认为"只是外观"——它们换的是字形，
+     * 每个字的推进宽度随之变化，与改 `fontSize` 同类。
+     *
+     * **`textIndent` 比上面几个更危险，单独说：** 它不只是"改了要重新分页"，而是
+     * **加上它就会让分页与渲染系统性地不一致，重新分页也救不回来**。原因是缩进按"每个硬断行段的
+     * 首行"生效，而 [breakLines] 量的是**整块**、[renderPage] 量的是**页内片段**：跨页续排的片段
+     * 在分页眼里是"续行、不缩进"，在渲染眼里却是"段首、要缩进"。实测（900px 宽、24px 字、
+     * 一段长文）**14 页里 12 页溢出**：分页 13 行、渲染 14 行，渲染高 616px > 视口 600px。
+     * 详见报告 R1-3。所以段首缩进**不能**靠这个字段实现。
+     *
+     * ### 换字体的正确路径**当前不存在**
+     *
+     * 本方法**从不设置 `fontFamily`**，所以实际字体完全由 [measurer] 的默认
+     * `FontFamily.Resolver` 决定（生产环境即 `LocalFontFamilyResolver`）。
+     * [Typography.fontFamilyId] **只是分页缓存与行高缓存的 key**，本类不解析它、不会据它去选字体。
+     *
+     * 因此"换字体"这件事在 M1 里还没有实现路径：调用方**不能**靠 `copy(fontFamily = …)` 来做
+     * （那会让渲染与分页分叉）。真要支持，得由本类接收一个 `FontFamily` 并同时写进 [textStyle]
+     * 与缓存 key，届时 `fontFamilyId` 才会从"标签"变成"真正的选择器"。
      */
     fun textStyle(typography: Typography): TextStyle = TextStyle(
         fontSize = with(density) { safeFontSizePx(typography).toSp() },

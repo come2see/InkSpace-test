@@ -32,7 +32,16 @@ configurations.all {
     // 本工程，`:app` 的 exclude 管不到 `:book-android` 自己的编译类路径。
     // 两条都要：`exclude(group = ...)` 是精确匹配，挡了 androidx.compose.material 并不会顺带挡住
     // androidx.compose.material3——它是另一个 group。
-    // 有效性与"当前是否真有东西被挡掉"的实测结论见 :app/build.gradle.kts 同处的注释。
+    //
+    // **本模块这两条与 `:app` 的性质不同：这里是前向护栏，当前空转。** Task 8 双向对照实测：
+    // `:book-android` 的 debugCompileClasspath / debugRuntimeClasspath /
+    // debugAndroidTestCompileClasspath 在**有/无** exclude 下都是 **0 条** material*——本模块只依赖
+    // spatial-ui-foundation / spatial-ui-design，没有 ui-tooling 那条 runtime 传递链。
+    // 而 `:app` 的 material exclude 是**承重**的（无它则 922 个 material 类进 APK），详见
+    // `:app/build.gradle.kts` 同处注释，不要把两者混为一谈。
+    //
+    // 有效性正对照：在本模块显式声明 material:1.7.8 + material3:1.4.0，带 exclude 时两者都进不了
+    // classpath，去掉 exclude 时立刻出现（含 material-ripple 等传递件）。
     exclude(group = "androidx.compose.material")
     exclude(group = "androidx.compose.material3")
 }
