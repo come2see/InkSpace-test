@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -257,7 +258,7 @@ class ComposeLineBreakerContractTest {
             for (height in listOf(173f, 200f, 520f)) {
                 val pages = paginator.paginate(FIXTURE_BLOCKS, FIXTURE_BLOCKS.indices, Viewport(width, height), ty)
                 pages.forEachIndexed { pageIndex, page ->
-                    val rendered = renderPage(page, FIXTURE_BLOCKS, ty)
+                    val rendered = breaker.renderPage(page, FIXTURE_BLOCKS, ty)
                     val layout = measurer.measure(
                         text = rendered,
                         style = breaker.textStyle(ty),
@@ -293,34 +294,59 @@ class ComposeLineBreakerContractTest {
     @Test
     fun renderedLinesMatchTheLineBoxSlices() {
         // 逐行对照文本内容，而不是只对行数：行数相同但整体错位一个字符（getLineEnd 重载选错的症状）
-        // 在这里会暴露。单块的页面才能逐行直接比对——跨块页面的块间多一个 `\n` 连接符。
+        // 在这里会暴露。单块的页面才能逐行直接比对——跨块页面的块间多**两个** `\n`（`"\n\n"` 连接符，
+        // 那个空行就是段间距），逐行下标会错开。
+        //
+        // **两个 fixture 都是承重的**：纯中文块（无 `\n`）钉住普通折行；**含段内 `\n` 的块**钉住
+        // "换行符归哪一行"——只有后者能让本用例在 MUT-A（`getLineEnd(visibleEnd = true)`）下变红，
+        // 因为无换行的纯中文块上两个重载给出完全相同的结果。少了它，本用例在整个变异矩阵里没有哨兵。
         val ty = typography()
-        val block = FIXTURE_BLOCKS[4]
-        val pages = Paginator(breaker).paginate(listOf(block), 0..0, Viewport(320f, 300f), ty)
-        assertTrue("fixture 应被拆成多页", pages.size > 1)
-        pages.forEach { page ->
-            val rendered = renderPage(page, listOf(block), ty)
-            val layout = measurer.measure(
-                text = rendered,
-                style = breaker.textStyle(ty),
-                constraints = Constraints(maxWidth = 320),
-                density = density,
-            )
-            assertEquals(page.lines.size, layout.lineCount)
-            val base = page.lines.first().startChar
-            page.lines.forEachIndexed { i, box ->
-                val renderedLine = rendered.text.substring(
-                    layout.getLineStart(i),
-                    layout.getLineEnd(i),
+        val renderTy = breaker.withBlankLineParagraphSpacing(ty)
+        var checkedPages = 0
+        var checkedLinesEndingWithNewline = 0
+        for (block in LINE_SLICE_FIXTURES) {
+            val pages = Paginator(breaker).paginate(listOf(block), 0..0, Viewport(320f, 300f), ty)
+            assertTrue("fixture 应被拆成多页：${block.text.take(8).debug()}…", pages.size > 1)
+            pages.forEach { page ->
+                val rendered = breaker.renderPage(page, listOf(block), renderTy)
+                val layout = measurer.measure(
+                    text = rendered,
+                    style = breaker.textStyle(ty),
+                    constraints = Constraints(maxWidth = 320),
+                    density = density,
                 )
-                assertEquals(
-                    "第 $i 行文本与 LineBox 切片不一致",
-                    block.text.substring(box.startChar, box.endChar),
-                    renderedLine,
-                )
-                assertEquals("第 $i 行起点错位", box.startChar - base, layout.getLineStart(i))
+                // **逐行文本对照放在行数断言之前**，且只走两者的公共前缀。否则行数一旦不同，
+                // 行数那条会先抛，而它与 renderedPageHasExactlyThePaginatedLineCount 重复——
+                // 真正独有的"逐行文本"断言就永远走不到（MUT-A 下正是如此）。
+                val base = page.lines.first().startChar
+                page.lines.take(layout.lineCount).forEachIndexed { i, box ->
+                    val renderedLine = rendered.text.substring(
+                        layout.getLineStart(i),
+                        layout.getLineEnd(i),
+                    )
+                    val slice = block.text.substring(box.startChar, box.endChar)
+                    // 片段末尾的那一个 `\n` 被 renderPage 去掉了（否则 StaticLayout 会多产出一个零长度
+                    // 末行），所以只有**本页最后一行**要按去尾后的样子比；其余行的行尾 `\n` 都保留。
+                    val expected = if (i == page.lines.lastIndex) slice.removeSuffix("\n") else slice
+                    if (slice.endsWith("\n")) checkedLinesEndingWithNewline++
+                    assertEquals(
+                        "第 $i 行文本与 LineBox 切片不一致（fixture=${block.text.take(6).debug()}…）",
+                        expected,
+                        renderedLine,
+                    )
+                    assertEquals("第 $i 行起点错位", box.startChar - base, layout.getLineStart(i))
+                }
+                assertEquals("渲染行数与 LineBox 数不一致", page.lines.size, layout.lineCount)
+                checkedPages++
             }
         }
+        assertTrue("没有检查到足够的页面", checkedPages >= 4)
+        // 自检：必须真的比对过"以 \n 结尾的行"，否则含段内换行的 fixture 等于没起作用，
+        // MUT-A 的哨兵也就不存在了。
+        assertTrue(
+            "没有比对到任何以 \\n 结尾的行，含段内换行的 fixture 等于没测",
+            checkedLinesEndingWithNewline >= 2,
+        )
     }
 
     // ---------------------------------------------------------------- 段间距：算的 = 画的
@@ -347,7 +373,7 @@ class ComposeLineBreakerContractTest {
                     val runs = blockRunsOf(page)
                     val reserved = page.lines.size * lineHeight + (runs - 1) * ty.paragraphSpacingPx
                     val rendered = measurer.measure(
-                        text = renderPage(page, FIXTURE_BLOCKS, ty),
+                        text = breaker.renderPage(page, FIXTURE_BLOCKS, ty),
                         style = breaker.textStyle(ty),
                         constraints = Constraints(maxWidth = width.toInt()),
                         density = density,
@@ -383,7 +409,7 @@ class ComposeLineBreakerContractTest {
             val runs = blockRunsOf(page)
             val reserved = page.lines.size * prodLineHeight + (runs - 1) * prodTy.paragraphSpacingPx
             val rendered = measurer.measure(
-                text = renderPage(page, prodBlocks, prodTy),
+                text = breaker.renderPage(page, prodBlocks, prodTy),
                 style = breaker.textStyle(prodTy),
                 constraints = Constraints(maxWidth = 900),
                 density = density,
@@ -428,8 +454,12 @@ class ComposeLineBreakerContractTest {
                 val runs = blockRunsOf(page)
                 if (runs <= 1) return@forEach
                 val reserved = page.lines.size * lineHeight + (runs - 1) * spacing
+                // 分页用偏离约束的 ty，**渲染必须用对齐过的**——否则 renderPage 的 require 会直接抛。
+                // 这不影响测量：renderPage 的输出只由 page/blocks 决定，typography 只被 require 用到
+                // （见 renderPage 的 KDoc「typography 只被 require 使用，不影响返回值」），所以这里量到的
+                // 字符串与"偏离约束时会渲染出来的字符串"完全相同。
                 val rendered = measurer.measure(
-                    text = renderPage(page, blocks, ty),
+                    text = breaker.renderPage(page, blocks, breaker.withBlankLineParagraphSpacing(ty)),
                     style = breaker.textStyle(ty),
                     constraints = Constraints(maxWidth = 480),
                     density = density,
@@ -453,6 +483,53 @@ class ComposeLineBreakerContractTest {
         }
         assertTrue("没有走到'偏小 ⇒ 溢出'那个方向", sawOverflow)
         assertTrue("没有走到'偏大 ⇒ 白扔空白'那个方向", sawSlack)
+    }
+
+    /**
+     * 钉住 [ComposeLineBreaker.renderPage] 开头那道 `require`。
+     *
+     * **这是本轮新增的护栏，而且它挡的是最有吸引力的那条错误路径**：[Typography] 是 4 个参数全公开、
+     * 无默认值的普通 data class，所以绕过 helper 的自然写法不是 `copy(...)` 而是**直接调主构造函数**
+     * `Typography(24f, 1.8f, 0f, "system")`——比走 helper 还少打字，而 `0f` 恰恰是仓库里现存全部
+     * `Typography(...)` 字面量用的值。没有这道 `require` 时，那条路径会让每页页底静默溢出。
+     *
+     * 三档偏离都要抛：`0f`（仓库里最常见的字面量）、`2 × lineHeight`（偏大）、
+     * `lineHeight - 0.6f`（**只差 0.6px**，正好是"算术行高 vs 实测行高"的差，必须被容差 0.5px 拦下）。
+     */
+    @Test
+    fun renderPageRejectsSpacingThatIsNotOneLineHeight() {
+        val base = typography()
+        val lineHeight = breaker.lineHeightPx(base)
+        val blocks: List<Block> = listOf(Paragraph("甲".repeat(12)), Paragraph("乙".repeat(12)))
+        val aligned = breaker.withBlankLineParagraphSpacing(base)
+        val pages = Paginator(breaker).paginate(blocks, 0..1, Viewport(480f, 1000f), aligned)
+        val page = pages.first { blockRunsOf(it) > 1 }
+
+        // 复审给的那条绕过路径，逐字照用：Task 11 最自然的写法，无 copy。
+        val bypass = Typography(24f, 1.8f, 0f, "system")
+        for (offSpec in listOf(base.copy(paragraphSpacingPx = 0f),
+                               base.copy(paragraphSpacingPx = 2f * lineHeight),
+                               base.copy(paragraphSpacingPx = lineHeight - 0.6f),
+                               bypass)) {
+            val expected = breaker.lineHeightPx(offSpec)
+            val thrown = assertThrows(
+                "spacing=${offSpec.paragraphSpacingPx}（期望 $expected）必须被 require 拦下",
+                IllegalArgumentException::class.java,
+            ) { breaker.renderPage(page, blocks, offSpec) }
+            val message = thrown.message.orEmpty()
+            Log.i(TAG, "[require] ty=$offSpec -> $message")
+            // 消息必须同时含实际值、期望值与正确入口，否则撞上它的人还得读源码才知道怎么办。
+            assertTrue("消息缺少实际值 ${offSpec.paragraphSpacingPx}；message=$message",
+                message.contains(offSpec.paragraphSpacingPx.toString()))
+            assertTrue("消息缺少期望值 $expected；message=$message", message.contains(expected.toString()))
+            assertTrue("消息缺少正确入口 withBlankLineParagraphSpacing；message=$message",
+                message.contains("withBlankLineParagraphSpacing"))
+        }
+
+        // 反方向：对齐过的 typography 必须放行（否则 require 就是把功能整个禁掉了）。
+        breaker.renderPage(page, blocks, aligned)
+        // 容差之内的浮点噪声也必须放行。
+        breaker.renderPage(page, blocks, base.copy(paragraphSpacingPx = lineHeight + 0.4f))
     }
 
     /** 钉住 helper 本身：它必须把段间距对齐成实测行高，且与传入的 spacing 无关。 */
@@ -511,7 +588,7 @@ class ComposeLineBreakerContractTest {
         val pages = Paginator(breaker).paginate(blocks, 0..0, Viewport(widthPx, 400f), ty)
         assertTrue("fixture 应被拆成多页", pages.size > 1)
         pages.forEach { page ->
-            val rendered = renderPage(page, blocks, ty)
+            val rendered = breaker.renderPage(page, blocks, breaker.withBlankLineParagraphSpacing(ty))
             val layout = measurer.measure(
                 text = rendered,
                 style = breaker.textStyle(ty),
@@ -583,6 +660,20 @@ class ComposeLineBreakerContractTest {
             Paragraph("很长的一段：" + "柳暗花明又一村，山重水复疑无路。".repeat(8)),
             Paragraph("以换行结尾的块。\n"),
             Paragraph("单"),
+        )
+
+        /**
+         * `renderedLinesMatchTheLineBoxSlices` 的两个 fixture。第二个含**两处段内 `\n`**——
+         * `Block.text` 允许含 `\n`（TXT 空行模式下段内单换行原样保留），而这正是 MUT-A 能被逐行
+         * 文本对照抓住的唯一路径。
+         */
+        val LINE_SLICE_FIXTURES: List<Block> = listOf(
+            FIXTURE_BLOCKS[4],
+            Paragraph(
+                "柳暗花明又一村。".repeat(4) + "\n" +
+                    "山重水复疑无路，中英混排 tail 2026。".repeat(3) + "\n" +
+                    "第三段：再来一点内容把它撑到多页。".repeat(4),
+            ),
         )
 
         val DEGENERATE_TYPOGRAPHIES = listOf(

@@ -6,6 +6,7 @@ import tech.illusion.inkspace.book.Block
 import tech.illusion.inkspace.book.layout.LineBox
 import tech.illusion.inkspace.book.layout.Page
 import tech.illusion.inkspace.book.layout.Typography
+import kotlin.math.abs
 
 /**
  * 把一页的行框还原成可渲染的 [AnnotatedString]。
@@ -49,12 +50,20 @@ import tech.illusion.inkspace.book.layout.Typography
  * - `spacing < lineHeightPx`（含 `0f`）⇒ 实绘 **>** 预留 ⇒ **页底溢出**；
  * - `spacing > lineHeightPx` ⇒ 实绘 < 预留 ⇒ 白扔空白。
  *
- * **分页与渲染都不会因此报错**，所以这条约束不能靠注释维持。取得自洽 [Typography] 的唯一正确入口是
- * [ComposeLineBreaker.withBlankLineParagraphSpacing]——它把这条耦合变成一次显式调用，绕过它就必须
- * 自己写 `copy(paragraphSpacingPx = …)`，那是一个 code review 能看见的动作。
+ * **分页与渲染本身都不会因此报错**（页底静默溢出或白扔空白），所以这条约束**由本函数开头的
+ * `require` 强制**：`paragraphSpacingPx` 与 `lineHeightPx(typography)` 相差 >= 0.5px 时**直接抛
+ * `IllegalArgumentException`**，在开发期崩掉，而不是留到真机上表现为溢出。
  *
- * 两条哨兵：`renderedHeightEqualsPaginatorReservedHeight`（经 helper 对齐时逐像素相等，覆盖多块多页）
- * 与 `paragraphSpacingMustEqualLineHeightKnownLimitation`（偏离时预留 != 实绘，两个方向都测）。
+ * 取得自洽 [Typography] 的正确入口是 [ComposeLineBreaker.withBlankLineParagraphSpacing]。
+ *
+ * **不要指望"绕过 helper 会在 code review 里被看见"**——本文件早先的注释这么写过，那是错的：
+ * [Typography] 是 `book-core` 里 4 个参数全公开、无默认值的普通 data class，绕过 helper 的自然写法
+ * 不是 `copy(...)` 而是**直接调主构造函数**（`Typography(24f, 1.8f, 0f, "system")`），比走 helper 还
+ * 少打字，而且 `0f` 恰好是仓库里所有现存字面量用的值。所以护栏必须是可执行的 `require`，不是注释。
+ *
+ * 三条哨兵：`renderedHeightEqualsPaginatorReservedHeight`（经 helper 对齐时逐像素相等，覆盖多块多页）、
+ * `paragraphSpacingMustEqualLineHeightKnownLimitation`（偏离时预留 != 实绘，两个方向都测）、
+ * `renderPageRejectsSpacingThatIsNotOneLineHeight`（`require` 真的挡住了直接构造那条路径）。
  *
  * ### ⚠️ 为什么**不用** `TextStyle.textIndent` 做段首缩进（两条独立理由，都已实测）
  *
@@ -98,45 +107,72 @@ import tech.illusion.inkspace.book.layout.Typography
  * 连接符的两个字符在块里**都不存在**（它们是渲染层加的），而被去掉的那个行尾 `\n` 在块里**真实存在**、
  * 占一个锚点字符位却不在渲染文本里。
  *
- * ### [typography] 目前未被使用
+ * ### [typography] 只被 `require` 使用，**不影响返回值**
  *
- * 保留在签名里是有意的，不是遗漏：所有与"行的几何"有关的样式都必须来自
- * [ComposeLineBreaker.textStyle]（调用方已经把它交给了 `BasicText`），本函数无法在没有 `Density`
- * 的前提下从 px 的 [Typography] 再算一份等价样式。将来加首行缩进/段前距时它就会被用上，届时改动
- * 不影响调用点。
+ * 本函数的输出只由 [page] 与 [blocks] 决定；[typography] 唯一的作用是那道前置检查。所以"用对齐过的
+ * typography 去渲染一批由未对齐 typography 分出来的页"得到的字符串与未对齐时**完全相同**——
+ * `paragraphSpacingMustEqualLineHeightKnownLimitation` 正是靠这一点在不触发 `require` 的前提下测量
+ * "偏离约束会怎样"。
+ *
+ * 与"行的几何"有关的样式一律来自 [ComposeLineBreaker.textStyle]（调用方已经把它交给了 `BasicText`），
+ * 本函数不在这里从 px 的 [Typography] 再算一份等价样式——那需要 `Density`，而且会把样式的真相源一分为二。
+ *
+ * ### 为什么是 [ComposeLineBreaker] 的扩展函数而不是顶层函数
+ *
+ * 上面那道 `require` 需要 [ComposeLineBreaker.lineHeightPx]（**实测**行高，算术值不够，差 0.6px 也会
+ * 让预留与实绘对不上）。做成扩展函数而不是搬进类体，是为了保留本文件与 `segmentText` 的私有性；
+ * 调用点与成员方法完全一致：`breaker.renderPage(page, blocks, typography)`。
  */
-@Suppress("UNUSED_PARAMETER")
-fun renderPage(
+fun ComposeLineBreaker.renderPage(
     page: Page,
     blocks: List<Block>,
     typography: Typography,
-): AnnotatedString = buildAnnotatedString {
-    val lines = page.lines
-    var i = 0
-    var firstSegment = true
-    while (i < lines.size) {
-        // 同一个块的**连续**行合并成一个片段。刻意不用 groupBy：groupBy 会把同一 blockIndex 的
-        // 非连续行也并成一段，一旦出现（不该出现，但 LineBox 列表是外部数据）就会把中间那个块的
-        // 文本整段吞掉，而不是暴露出来。
-        val blockIndex = lines[i].blockIndex
-        var j = i
-        while (j + 1 < lines.size && lines[j + 1].blockIndex == blockIndex) j++
+): AnnotatedString {
+    // 硬失败，不是警告。违约的后果是页底静默溢出（实测直接构造 Typography(24f, 1.8f, 0f, "system")
+    // 时 7/7 页每页溢出 148px，且不报任何错），所以必须在开发期就崩。
+    val expected = lineHeightPx(typography)
+    val actual = typography.paragraphSpacingPx
+    require(abs(actual - expected) < SPACING_TOLERANCE_PX) {
+        "paragraphSpacingPx 必须等于一个行高：实际 $actual，期望 $expected（相差 ${abs(actual - expected)}）。" +
+            "renderPage 把每个块边界画成恰好一个空行，段间距偏小会让页底溢出、偏大会白扔空白，两者都不报错。" +
+            "正确取值方式：ComposeLineBreaker.withBlankLineParagraphSpacing(typography)"
+    }
+    return buildAnnotatedString {
+        val lines = page.lines
+        var i = 0
+        var firstSegment = true
+        while (i < lines.size) {
+            // 同一个块的**连续**行合并成一个片段。刻意不用 groupBy：groupBy 会把同一 blockIndex 的
+            // 非连续行也并成一段，一旦出现（不该出现，但 LineBox 列表是外部数据）就会把中间那个块的
+            // 文本整段吞掉，而不是暴露出来。
+            val blockIndex = lines[i].blockIndex
+            var j = i
+            while (j + 1 < lines.size && lines[j + 1].blockIndex == blockIndex) j++
 
-        val text = blocks.getOrNull(blockIndex)?.text
-        if (text != null) {
-            // 块边界画成**恰好一个空行**：`"\n\n"` 里第一个 `\n` 结束上一段的末行、第二个 `\n` 自成
-            // 一个空行。这个空行就是段间距的实体，所以它要求
-            // `paragraphSpacingPx == lineHeightPx`（见 KDoc「调用方契约」）。
-            //
-            // **页首不加**，与 `Paginator` 里 `if (current.isNotEmpty())` 才累加段间距一一对应：
-            // 页首那一块在分页时没有被预留段间距，这里也就不能画。两边都是"块段数 - 1"份。
-            if (!firstSegment) append("\n\n")
-            firstSegment = false
-            append(segmentText(text, lines[i], lines[j]))
+            val text = blocks.getOrNull(blockIndex)?.text
+            if (text != null) {
+                // 块边界画成**恰好一个空行**：`"\n\n"` 里第一个 `\n` 结束上一段的末行、第二个 `\n` 自成
+                // 一个空行。这个空行就是段间距的实体，所以它要求
+                // `paragraphSpacingPx == lineHeightPx`（见 KDoc「调用方契约」）。
+                //
+                // **页首不加**，与 `Paginator` 里 `if (current.isNotEmpty())` 才累加段间距一一对应：
+                // 页首那一块在分页时没有被预留段间距，这里也就不能画。两边都是"块段数 - 1"份。
+                if (!firstSegment) append("\n\n")
+                firstSegment = false
+                append(segmentText(text, lines[i], lines[j]))
+            }
+            i = j + 1
         }
-        i = j + 1
     }
 }
+
+/**
+ * `require` 的容差。段间距是"一个行高"这件事在像素上是精确的，但 `lineHeightPx` 是浮点实测值
+ * （87.0 / 44.0 / 50.0 这类整数，但按 `Float` 存），容差取 0.5px 既能吸收浮点噪声，又足以拦住
+ * 任何真实的错配——最小的真实错配是"算术值 vs 实测值"，实测差 0.6px（86.4 vs 87.0），大于容差。
+ * 由 `renderPageRejectsSpacingThatIsNotOneLineHeight` 里 `lineHeight - 0.6f` 那一档钉住。
+ */
+private const val SPACING_TOLERANCE_PX = 0.5f
 
 /**
  * 取块文本上 `[first.startChar, last.endChar)` 的片段，并去掉末尾的一个 `\n`（理由见 [renderPage]）。

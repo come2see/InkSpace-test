@@ -76,7 +76,8 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 1. **[Typography.paragraphSpacingPx] 必须等于 [lineHeightPx]，走 [withBlankLineParagraphSpacing] 取值。**
  *    [renderPage] 把每个块边界画成**恰好一个空行**，而 `Paginator` 按 `paragraphSpacingPx` 预留高度；
- *    只有"段间距 == 一个行高"时两者才逐像素相等（偏小 ⇒ 页底溢出，偏大 ⇒ 白扔空白，**两者都不报错**）。
+ *    只有"段间距 == 一个行高"时两者才逐像素相等（偏小 ⇒ 页底溢出，偏大 ⇒ 白扔空白，**两者本身都不
+ *    报错**）。因此 [renderPage] 开头有一道 `require` 硬失败——违约在开发期就崩，不会留到真机。
  *    段首缩进则**做不到**，理由见 [renderPage] 的 KDoc「为什么不用 textIndent」一节。
  * 2. **传给 [breakLines] 的 `maxWidthPx` 与传给 `BasicText` 的宽度约束必须是同一个整数。**
  *    [safeMaxWidth] 对宽度做的是 `toInt()` **截断**：分页在 `floor(w)` 上断行，而渲染若拿到未截断的
@@ -190,17 +191,35 @@ class ComposeLineBreaker(
      * 两者只有在"段间距 == 一个行高"时才逐像素相等。差一点就是页底溢出（间距偏小）或白扔空白
      * （间距偏大），而且**分页与渲染都不会报错**。
      *
-     * 之所以做成具名函数而不是在 KDoc 里写一句"请让 spacing 等于 lineHeight"：注释拦不住任何人，
-     * 而这条路径让调用方**无法在不知道这条约束的情况下拿到一个自洽的 [Typography]**——
-     * 想绕过它就必须自己写 `copy(paragraphSpacingPx = …)`，那是一个显式的、能被 code review 看见的动作。
+     * ### 这个 helper **不是**护栏，[renderPage] 里的 `require` 才是
      *
-     * 用法（Task 11 定义 `defaultTypography` 时）：
+     * 本方法早先的 KDoc 声称"想绕过它就必须自己写 `copy(paragraphSpacingPx = …)`，那是一个能被
+     * code review 看见的动作"。**那句是错的**：[Typography] 是 `book-core` 里 4 个参数全公开、
+     * 无默认值的普通 data class，绕过本方法最自然的写法根本不是 `copy`，而是**直接调主构造函数**，
+     * 比走 helper 还少打字：
+     *
      * ```
-     * val typography = breaker.withBlankLineParagraphSpacing(
-     *     Typography(fontSizePx = 24f, lineSpacingMultiplier = 1.8f, paragraphSpacingPx = 0f, fontFamilyId = "system")
+     * // ⚠️ 反例：不会报错，但每页页底静默溢出（实测 900×600 下 7/7 页各溢出 148px）
+     * val typography = Typography(24f, 1.8f, 0f, "system")
+     * ```
+     *
+     * 而且 `0f` 恰恰是最有吸引力的字面量——它是仓库里现存全部 `Typography(...)` 字面量用的值。
+     * 所以真正的护栏是 [renderPage] 开头那道 `require`：段间距不等于一个行高时**直接抛
+     * `IllegalArgumentException`**。本方法的作用是提供**正确答案**，不是阻止错误答案。
+     *
+     * ### 正确用法（Task 11 定义 `defaultTypography` 时）
+     *
+     * ```
+     * val base = Typography(
+     *     fontSizePx = 24f,
+     *     lineSpacingMultiplier = 1.8f,
+     *     paragraphSpacingPx = 0f,   // 占位：马上被 helper 覆盖成实测行高，不要直接用 base
+     *     fontFamilyId = "system",
      * )
+     * val typography = breaker.withBlankLineParagraphSpacing(base)   // ← 交给 Paginator / renderPage 的是这个
      * ```
-     * 传进去的 `paragraphSpacingPx` 是多少无关紧要，会被覆盖。
+     *
+     * 传进去的 `paragraphSpacingPx` 是多少无关紧要，会被覆盖；**关键是别把 `base` 本身传下去**。
      *
      * 注意返回值**依赖实测行高**，因此换字号/行距/字体后必须**重新调用**——不能缓存一份
      * [Typography] 然后只改字号。由 `blankLineParagraphSpacingEqualsMeasuredLineHeight` 钉住。
