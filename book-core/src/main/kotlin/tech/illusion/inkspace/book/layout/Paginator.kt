@@ -16,14 +16,21 @@ class Paginator(private val breaker: LineBreaker) {
      *
      * **保证**：
      * - 返回的列表非空；
-     * - 除"整个范围排不出任何一行"这一种情况外，每一页至少含一行。页面永不为空是**防死循环
+     * - 除下面两种"排不出任何一行"的情况外，每一页至少含一行。页面永不为空是**防死循环
      *   的核心**：只要每页吃掉至少一行，翻页就一定在前进；若视口矮到装不下一个行高时产出零行
      *   页面，翻页会永远停在原地。
-     * - 唯一的空页出现在范围内没有任何可排内容时（空 [blocks]、空 [blockRange]、或范围内全是
-     *   零长度块如 `ImageBlock`），此时返回 `listOf(Page(emptyList()))`。**注意**它的
-     *   `startAnchor` 会退化为 `Anchor.START`，而不是 [blockRange] 的起点，见 [Page] 的 KDoc。
+     * - 空页只出现在两种情况，均返回 `listOf(Page(emptyList()))`：
+     *   1. 范围内没有任何可排内容（空 [blocks]、空 [blockRange]、范围完全落在 `blocks.indices`
+     *      之外、或范围内全是零长度块如 `ImageBlock`）；
+     *   2. [viewport] 病态（宽或高非有限、或 <= 0），见实现里的兜底说明。
      *
-     * 超出 `blocks.indices` 的下标被静默跳过，方便调用方直接传"当前章 ± 1 章"的粗范围。
+     *   **注意**空页的 `startAnchor` 会退化为 `Anchor.START`，而不是 [blockRange] 的起点，
+     *   见 [Page] 的 KDoc。
+     * - 病态的 [Typography.paragraphSpacingPx]（负数/NaN）与病态的 [LineBreaker.lineHeightPx]
+     *   返回值（<= 0/非有限）都被兜底，不会产出无界长页或把整章塞进一页。
+     *
+     * 超出 `blocks.indices` 的下标被静默跳过（区间先 clamp 再遍历），方便调用方直接传
+     * "当前章 ± 1 章"的粗范围。
      */
     fun paginate(
         blocks: List<Block>,
@@ -31,11 +38,31 @@ class Paginator(private val breaker: LineBreaker) {
         viewport: Viewport,
         typography: Typography,
     ): List<Page> {
-        // coerceAtLeast(1f)：行高为 0（fontSizePx=0 之类的病态输入）会让 used 永不增长，
-        // 整章挤进一页。这里不会死循环——本方法所有循环跑的都是有限的 blockRange / ends 列表——
-        // 但一页装下十万行同样是不可用的，所以给行高兜一个正下限。
-        // **无用例钉住**：需要 lineHeightPx 返回 <= 0 的病态断行器，M1 的两个实现都不会。
-        val lineHeight = breaker.lineHeightPx(typography).coerceAtLeast(1f)
+        // 病态视口一律返回单空页。**不是理论情形**：Compose 首帧 measure 给出 0 宽是真实瞬态。
+        // 两种失败都必须挡住：
+        // - 0/负宽：断行器退化成每行 1 字，一章排出十万级页面——全是首帧过后立刻被丢弃的垃圾，
+        //   还要白付一遍 O(字符数) 的排版。
+        // - NaN：下面所有 `used + … > heightPx` 恒假，整章被静默塞进一页。**不崩、不报错、
+        //   结果全错**是最难查的一类失败，比抛异常危险得多。
+        // 非有限值（含 +Infinity）一并拒绝：它会让断行器里的 `maxWidthPx / fontSizePx` 溢出成
+        // Int.MAX_VALUE。将来若要支持"无界高度"的滚动模式，应显式加参数，不要靠 Infinity 走进来。
+        // 由 `degenerate viewport yields a single empty page` 钉住。
+        if (!viewport.widthPx.isFinite() || viewport.widthPx <= 0f) return listOf(Page(emptyList()))
+        if (!viewport.heightPx.isFinite() || viewport.heightPx <= 0f) return listOf(Page(emptyList()))
+
+        // 行高兜底。`coerceAtLeast(1f)` 挡 <= 0：行高为 0 会让 used 永不增长、整章挤进一页
+        // （这里不会死循环——本方法所有循环跑的都是有限的 blockRange / ends 列表——但一页装下
+        // 十万行同样不可用）。`isFinite` 挡 NaN/Infinity：**`coerceAtLeast` 对 NaN 无效**
+        // （`NaN < 1f` 为假，NaN 会原样穿过去），之后每个换页比较都恒假，同样把整章塞进一页。
+        // 由 `non positive or non finite line height falls back to a positive floor` 钉住。
+        val rawLineHeight = breaker.lineHeightPx(typography)
+        val lineHeight = if (rawLineHeight.isFinite()) rawLineHeight.coerceAtLeast(1f) else 1f
+
+        // 段间距兜底，理由与行高同构：负间距让 used 向下漂移，单页无界堆行（实测 -100 → 5 段
+        // 全挤一页）；NaN 让 used 变成 NaN，之后所有换页比较恒假。同样是静默错误。
+        // 由 `negative or non finite paragraph spacing is treated as zero` 钉住。
+        val paragraphSpacing = typography.paragraphSpacingPx
+            .let { if (it.isFinite()) it.coerceAtLeast(0f) else 0f }
         val pages = mutableListOf<Page>()
         var current = mutableListOf<LineBox>()
         var used = 0f
@@ -49,8 +76,15 @@ class Paginator(private val breaker: LineBreaker) {
             }
         }
 
-        for (blockIndex in blockRange) {
-            if (blockIndex !in blocks.indices) continue
+        // 先把区间收进 blocks.indices 再遍历，而不是在循环体里逐个判 `!in blocks.indices`：
+        // 本方法的 KDoc 明确鼓励调用方传"当前章 ± 1 章"的粗范围，逐个判的代价是 O(range) 而不是
+        // O(blocks)——实测 `Int.MIN_VALUE..Int.MAX_VALUE` 要 1.9 秒。clamp 之后循环体里的
+        // blockIndex 必然合法（IntRange 步长为 1、首尾都已收进 indices），所以那道判断被删掉了：
+        // 留着就是不可达的死代码。空 blocks 时 lastIndex 为 -1，区间自然为空。
+        // 这一步**行为等价**、纯性能修复，无用例能区分；由
+        // `block range far outside blocks indices behaves like the clamped range` 钉住结果一致性。
+        val clamped = blockRange.first.coerceAtLeast(0)..blockRange.last.coerceAtMost(blocks.lastIndex)
+        for (blockIndex in clamped) {
             val text = blocks[blockIndex].text
             // 零长度块（ImageBlock）不产行。**这一步的位置是承重的**：挪到段间距之后（或删掉），
             // 每个零长度块都会吃掉一份段间距，两段之间夹一张图就凭空多出一个空段的高度。
@@ -65,10 +99,10 @@ class Paginator(private val breaker: LineBreaker) {
             // 段间距一起丢弃，结果完全相同（实测：把这里换成无条件累加，12 条用例全绿）。保留它
             // 只为表达"段间距不跨页"的意图，并避免让 used 短暂带上一份注定被丢弃的间距。
             if (current.isNotEmpty()) {
-                if (used + typography.paragraphSpacingPx + lineHeight > viewport.heightPx) {
+                if (used + paragraphSpacing + lineHeight > viewport.heightPx) {
                     flush()
                 } else {
-                    used += typography.paragraphSpacingPx
+                    used += paragraphSpacing
                 }
             }
 

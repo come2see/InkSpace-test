@@ -31,15 +31,23 @@ data class LineBox(val blockIndex: Int, val startChar: Int, val endChar: Int)
  *
  * ### 给定位当前页的调用方
  *
- * [Paginator] 保证返回列表里每一页至少有一行（唯一例外见 [Paginator.paginate]），因此
- * [startAnchor] 沿列表**严格递增**，`pages.indexOfLast { it.startAnchor <= anchor }` 是良定义的。
- * 两条陷阱：
+ * [Paginator] 保证返回列表里每一页至少有一行（例外见 [Paginator.paginate]），因此 [startAnchor]
+ * 沿列表**严格递增**，`pages.indexOfLast { it.startAnchor <= anchor }` 能唯一确定当前页。
+ * 三条陷阱：
  *
+ * 0. **那个表达式会返回 -1，必须 `.coerceAtLeast(0)`。** 它只在"anchor 不早于第 0 页起点"时才
+ *    落在合法下标上，而以下两种情况都会让第 0 页的 [startAnchor] 晚于一个真实存在、且会被持久化
+ *    的锚点，`indexOfLast` 于是返回 -1，直接拿去索引数组就是 `IndexOutOfBounds`：
+ *    - **按章分页**：`paginate(blocks, 1..2, …)` 的第 0 页从 `Anchor(1, 0)` 开始，传入
+ *      `Anchor(0, 0)` / `Anchor(0, 5)`（上一章的位置）即为 -1。这是 M1 的常规路径，不是边缘情形。
+ *    - **章首是零长度块**：见下面第 2 条。
  * 1. **要持久化的是 [startAnchor]，不是 [endAnchor]。** 在块边界上 `endAnchor` 等于
  *    `Anchor(b, len_b)`，严格小于下一页的 `Anchor(b + 1, 0)`，用它去 `indexOfLast` 会定位到
- *    **上一页**。
- * 2. 零长度块（`ImageBlock`）产不出任何 [LineBox]，[startAnchor] 序列会整块跳过它，
- *    落在图片处的锚点会解析到它前面那一页。M1 不渲染图片，先接受。
+ *    **上一页**（表现为"重开 App 退了一页"）。
+ * 2. 零长度块（`ImageBlock`）产不出任何 [LineBox]，[startAnchor] 序列会整块跳过它。落在图片上的
+ *    锚点因此解析到**它前面那一页**——但**这只对块流中段的图片成立**。若图片是分页范围的第一个
+ *    块（章首插图/EPUB 封面），它前面没有任何页，`Anchor(0, 0)` 会得到 -1 而不是 0。
+ *    M1 不渲染图片，先接受，但 -1 必须按第 0 条兜住。
  */
 data class Page(val lines: List<LineBox>) {
 

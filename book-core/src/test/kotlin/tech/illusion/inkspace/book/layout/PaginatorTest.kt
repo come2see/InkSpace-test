@@ -2,9 +2,11 @@ package tech.illusion.inkspace.book.layout
 
 import tech.illusion.inkspace.book.Anchor
 import tech.illusion.inkspace.book.Block
+import tech.illusion.inkspace.book.BookIndex
 import tech.illusion.inkspace.book.ImageBlock
 import tech.illusion.inkspace.book.Paragraph
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -61,6 +63,12 @@ class PaginatorTest {
 
         val three = paginator.paginate(listOf(para(5), para(5), para(5)), 0..2, viewport, spaced)
         assertEquals(2, three.size)
+
+        // 追加（修复轮 1）：只断言页数抓不到"段间距生效但加错位置"——例如把间距记到页首、
+        // 或让它落在错误的块之间，页数可能仍然对得上。把行内容一起钉住。
+        assertEquals(listOf(LineBox(0, 0, 5), LineBox(1, 0, 5)), two[0].lines)
+        assertEquals(listOf(LineBox(0, 0, 5), LineBox(1, 0, 5)), three[0].lines)
+        assertEquals(listOf(LineBox(2, 0, 5)), three[1].lines)
     }
 
     @Test
@@ -163,4 +171,192 @@ class PaginatorTest {
         // 跳过的块仍然占一个块索引，第二段的 blockIndex 是 2 而不是 1
         assertEquals(listOf(LineBox(0, 0, 5), LineBox(2, 0, 5)), pages[0].lines)
     }
+
+    // ---- 修复轮 1：契约缺口与病态输入护栏 ----
+
+    @Test
+    fun `across a block boundary endAnchor is strictly before the next startAnchor`() {
+        // 本任务报告里的头号 Task 10 结论，之前没有任何用例钉住：
+        // 跨块换页时 endAnchor 与下一页 startAnchor **不相等**，但 globalOffset 相同。
+        // 40 字一段 = 4 行 = 满一页，所以第 1 页从块 1 的第 0 字开始。
+        val blocks: List<Block> = listOf(para(40), para(40))
+        val pages = paginator.paginate(blocks, 0..1, viewport, typography)
+        assertEquals(2, pages.size)
+        assertEquals(Anchor(0, 40), pages[0].endAnchor)
+        assertEquals(Anchor(1, 0), pages[1].startAnchor)
+        // 严格小于，而不是相等——同块内相邻页才相等（见 T2/T5/T9）
+        assertTrue(pages[0].endAnchor < pages[1].startAnchor)
+        // 而 globalOffset 认为这两个位置是同一个（约束 A：位置比较只能用 Anchor.compareTo）
+        val index = BookIndex(blocks)
+        assertEquals(index.globalOffset(pages[0].endAnchor), index.globalOffset(pages[1].startAnchor))
+    }
+
+    @Test
+    fun `line boxes tile every block exactly across many viewports`() {
+        // 不变式护栏：Task 8 换上真断行器后最容易被静默破坏的三条性质。
+        // 混合 fixture：短块、含段内换行的块、图片块、含空行的块、长块、单字块。
+        val blocks: List<Block> = listOf(
+            para(5),
+            Paragraph("字".repeat(12) + "\n" + "字".repeat(3)),
+            ImageBlock("plate.png"),
+            Paragraph("字".repeat(7) + "\n" + "\n" + "字".repeat(21)),
+            para(120),
+            Paragraph("字"),
+        )
+        for (w in listOf(15f, 33f, 100f, 250f)) {
+            for (h in listOf(11f, 27f, 40f, 150f)) {
+                for (s in listOf(0f, 12f)) {
+                    val where = "viewport=${w}x$h spacing=$s"
+                    val pages = paginator.paginate(
+                        blocks,
+                        blocks.indices,
+                        Viewport(w, h),
+                        typography.copy(paragraphSpacingPx = s),
+                    )
+                    assertTrue("$where：页列表不能为空", pages.isNotEmpty())
+                    // 不变式 1：没有空页（否则 UI 层翻页不前进）
+                    pages.forEachIndexed { i, page ->
+                        assertTrue("$where：第 $i 页是空页", page.lines.isNotEmpty())
+                    }
+                    // 不变式 2：startAnchor 严格递增（否则 indexOfLast 定位当前页失效）
+                    for (i in 1 until pages.size) {
+                        assertTrue(
+                            "$where：第 ${i - 1} 页与第 $i 页的 startAnchor 未严格递增",
+                            pages[i - 1].startAnchor < pages[i].startAnchor,
+                        )
+                    }
+                    // 不变式 3：每个非空块被 LineBox 精确铺满 0..text.length，无缝、无叠、无零长度行
+                    val nextExpected = mutableMapOf<Int, Int>()
+                    for (line in pages.flatMap { it.lines }) {
+                        assertEquals(
+                            "$where：块 ${line.blockIndex} 在 ${line.startChar} 处有缝隙或重叠",
+                            nextExpected[line.blockIndex] ?: 0,
+                            line.startChar,
+                        )
+                        assertTrue(
+                            "$where：块 ${line.blockIndex} 出现零长度行 @${line.startChar}",
+                            line.endChar > line.startChar,
+                        )
+                        nextExpected[line.blockIndex] = line.endChar
+                    }
+                    for (i in blocks.indices) {
+                        val len = blocks[i].text.length
+                        if (len == 0) {
+                            assertNull("$where：零长度块 $i 不应产出行", nextExpected[i])
+                        } else {
+                            assertEquals("$where：块 $i 未被铺满", len, nextExpected[i])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `leading zero length block leaves the first page starting at the next block`() {
+        // 章首是图片时，第 0 页的 startAnchor 是 Anchor(1, 0)，**不是** Anchor(0, 0)。
+        val blocks: List<Block> = listOf(ImageBlock("cover.png"), para(5), para(5))
+        val pages = paginator.paginate(blocks, 0..2, viewport, typography)
+        assertEquals(1, pages.size)
+        assertEquals(Anchor(1, 0), pages[0].startAnchor)
+        assertEquals(listOf(LineBox(1, 0, 5), LineBox(2, 0, 5)), pages[0].lines)
+        // 由此：持久化的 Anchor(0, 0)（落在章首图片上）会让定位当前页的表达式返回 -1。
+        // 这是 Task 10 必须 coerceAtLeast(0) 的原因，见 Page 的 KDoc。
+        assertEquals(-1, pages.indexOfLast { it.startAnchor <= Anchor(0, 0) })
+        assertEquals(0, pages.indexOfLast { it.startAnchor <= Anchor(0, 0) }.coerceAtLeast(0))
+    }
+
+    @Test
+    fun `page capacity boundary keeps exactly four lines on one page`() {
+        // 行高 10、视口高 40 → 恰好 4 行满页（判据是 `>`，不是 `>=`）。
+        // 40 字 = 4 行 → 1 页；41 字 = 5 行 → 2 页。
+        val exact = paginator.paginate(listOf(para(40)), 0..0, viewport, typography)
+        assertEquals(1, exact.size)
+        assertEquals(4, exact[0].lines.size)
+
+        val overflow = paginator.paginate(listOf(para(41)), 0..0, viewport, typography)
+        assertEquals(2, overflow.size)
+        assertEquals(4, overflow[0].lines.size)
+        assertEquals(listOf(LineBox(0, 40, 41)), overflow[1].lines)
+    }
+
+    @Test
+    fun `non positive or non finite line height falls back to a positive floor`() {
+        // 病态断行器：行高 <= 0 或非有限。若不兜底，used 永不增长（或恒为 NaN），
+        // 整章无论多长都塞进一页。兜底为 1px 后，视口高 40 → 每页 40 行。
+        // 410 字 = 41 行 → 2 页（40 + 1）。
+        for (bad in listOf(0f, -5f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            val pages = Paginator(FixedLineHeightBreaker(bad))
+                .paginate(listOf(para(410)), 0..0, viewport, typography)
+            assertEquals("lineHeightPx=$bad", 2, pages.size)
+            assertEquals("lineHeightPx=$bad", 40, pages[0].lines.size)
+            assertEquals("lineHeightPx=$bad", 1, pages[1].lines.size)
+        }
+    }
+
+    @Test
+    fun `degenerate viewport yields a single empty page`() {
+        // Compose 首帧 measure 给出 0 宽是真实瞬态；NaN 更糟——所有换页比较恒假，
+        // 整章被静默塞进一页（不崩、不报错、结果全错）。一律返回单空页，等真实视口到了再分页。
+        val degenerate = listOf(
+            Viewport(0f, 40f),
+            Viewport(-5f, 40f),
+            Viewport(Float.NaN, 40f),
+            Viewport(Float.POSITIVE_INFINITY, 40f),
+            Viewport(100f, 0f),
+            Viewport(100f, -5f),
+            Viewport(100f, Float.NaN),
+            Viewport(100f, Float.POSITIVE_INFINITY),
+        )
+        for (v in degenerate) {
+            val pages = paginator.paginate(listOf(para(65)), 0..0, v, typography)
+            assertEquals("viewport=$v", 1, pages.size)
+            assertTrue("viewport=$v", pages[0].lines.isEmpty())
+        }
+    }
+
+    @Test
+    fun `negative or non finite paragraph spacing is treated as zero`() {
+        // 负间距会让 used 向下漂移、单页无界堆行；NaN 会让 used 变成 NaN、之后所有换页比较恒假。
+        // 兜底为 0 后：5 段各 1 行、行高 10、视口高 40 → 4 行 + 1 行 = 2 页。
+        val five = List(5) { para(5) }
+        for (bad in listOf(-100f, Float.NaN, Float.NEGATIVE_INFINITY)) {
+            val pages = paginator.paginate(
+                five,
+                0..4,
+                viewport,
+                typography.copy(paragraphSpacingPx = bad),
+            )
+            assertEquals("paragraphSpacingPx=$bad", 2, pages.size)
+            assertEquals("paragraphSpacingPx=$bad", 4, pages[0].lines.size)
+            assertEquals("paragraphSpacingPx=$bad", 1, pages[1].lines.size)
+        }
+    }
+
+    @Test
+    fun `block range far outside blocks indices behaves like the clamped range`() {
+        val blocks: List<Block> = listOf(para(10), para(10))
+        val exact = paginator.paginate(blocks, 0..1, viewport, typography)
+
+        // 整个 Int 区间与精确区间结果相同（clamp 后代价是 O(blocks) 而不是 O(range)）
+        assertEquals(exact, paginator.paginate(blocks, Int.MIN_VALUE..Int.MAX_VALUE, viewport, typography))
+        assertEquals(exact, paginator.paginate(blocks, -100..100, viewport, typography))
+
+        // 完全落在 indices 之外、以及逆序区间 → 排不出任何一行 → 单空页
+        for (range in listOf(-50..-1, 7..9, 1..0, 5..2)) {
+            val pages = paginator.paginate(blocks, range, viewport, typography)
+            assertEquals("range=$range", 1, pages.size)
+            assertTrue("range=$range", pages[0].lines.isEmpty())
+        }
+    }
+}
+
+/** 只为钉住行高兜底而存在：断行按 [FakeLineBreaker]，行高恒为给定的病态值。 */
+private class FixedLineHeightBreaker(private val height: Float) : LineBreaker {
+    private val delegate = FakeLineBreaker()
+
+    override fun breakLines(text: String, typography: Typography, maxWidthPx: Float): List<Int> =
+        delegate.breakLines(text, typography, maxWidthPx)
+
+    override fun lineHeightPx(typography: Typography): Float = height
 }

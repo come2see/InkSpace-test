@@ -14,6 +14,10 @@ package tech.illusion.inkspace.book.layout
  * 折行规则：先按 `\n` 切成硬行，每条硬行再按每行字符数折行。`\n` 计入它所结束的那一行的
  * 区间、但不占宽度，因此 perLine=10 时 `"0123456789\n"` 是**一行 11 个字符位**，而不是
  * 10 字一行、`\n` 再单独占一行。
+ *
+ * 已知局限：`maxWidthPx` 非有限时 `perLine` 会溢出成 `Int.MAX_VALUE`、`pos + perLine` 随之翻负，
+ * 折行循环失控。本类不自己防这一手——[Paginator] 已在入口拒绝非有限/非正视口，经由 `paginate`
+ * 走不到；直接单测 `breakLines` 时请传有限正宽。
  */
 class FakeLineBreaker : LineBreaker {
 
