@@ -64,7 +64,8 @@ object ChapterSplitter {
         // 静默破坏 BookIndex.chapterIndexOf 的前置条件。
         val found = mutableListOf<Chapter>()
         paragraphs.forEachIndexed { index, raw ->
-            val line = raw.trim()
+            // 判定与标题文本都取**首行**，见 [firstLineOf]。两者用同一个值，不会各自漂移。
+            val line = firstLineOf(raw)
             if (isHeading(line)) {
                 found += Chapter(title = line, startBlock = index)
             }
@@ -81,11 +82,39 @@ object ChapterSplitter {
     }
 
     /**
+     * 取段落的**首行**（两端 trim）。判定与 [Chapter.title] 都用它。
+     *
+     * **为什么必须取首行**：`TxtParser` 的空行模式按空行分段，因此"段间空行、标题与正文
+     * 首行只隔单换行"这种中文网络小说 TXT 的主流形态，会让"标题 + 正文首行"落进**同一个
+     * 段落**，段内留着 `\n`。而 [HEADING_PATTERNS] 都以 `.*$` 收尾，正则的 `.` 默认不跨
+     * `\n`，用整段去 `matches` 会**整段失配**——后果不是少切一两章，而是全书一章都切不出来，
+     * 目录塌成一条 `第 1 节` 固定分节回退。由 `treats the first line of a paragraph as the
+     * heading` 与 TxtParserTest 的 `splits chapters when a heading shares its paragraph
+     * with the first body line` 钉住。
+     *
+     * 修在这里而不是改分段逻辑，是刻意的：块结构一字不动，排版层与"段内硬折行"的文件
+     * 都不受影响，只修目录。
+     *
+     * **trim 是承重的**：`substringBefore('\n')` 会留下标题后的尾随空格，不 trim 则
+     * `Chapter.title` 带着看不见的空格进目录。由上述第一条用例的第二段（标题后有尾随空格）
+     * 钉住。
+     *
+     * **代价**：见 `KNOWN LIMITATION - hard-wrapped body text starting with a heading
+     * pattern is miscut`。硬折行正文若首行短、以编号标题模式开头、且句号落在下一行，
+     * 会被误切。修复前这种形态是被"整段失配"顺带挡住的，不是守卫在起作用。按本项目已确立
+     * 的严重度排序（目录空洞比多一条假条目更糟），这个交换方向有利。
+     */
+    private fun firstLineOf(raw: String): String = raw.trim().substringBefore('\n').trim()
+
+    /**
      * 三道通用守卫在模式匹配**之前**统一施加，因此对所有 [HEADING_PATTERNS] 等效生效。
+     *
+     * **入参必须是单行**（由 [firstLineOf] 保证）。传入多行字符串时，`.*$` 不跨 `\n`，
+     * 所有模式都会失配——那正是本类曾经的 bug，不要把多行值喂进来。
      * 新增模式时不要把守卫写进正则内部——那样会给后来者留下绕过的口子。
      *
      * **顺序约束（改动前必读）**：判空必须排在 `line.last()` **之前**。调用方传入的是
-     * `raw.trim()`，空段落和纯空白段（TXT 里都很常见）都会 trim 成空串，此时 `last()` 会抛
+     * `firstLineOf(raw)`，空段落和纯空白段（TXT 里都很常见）都会 trim 成空串，此时 `last()` 会抛
      * `NoSuchElementException` 而不是返回 false——这是崩溃而非误判。把判空移到句末标点守卫
      * 之后、或把守卫内联回调用处的循环，都会静默重新引入这个崩溃面。该约束由
      * ChapterSplitterTest 中 `handles empty and blank paragraphs without crashing` 钉住。

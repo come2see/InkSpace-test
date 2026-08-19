@@ -357,6 +357,18 @@ class TxtParserTest {
     }
 
     /**
+     * 只有 BOM、没有正文的 2 字节文件是合法的空 UTF-16 文本文件，应放行。这个分支**可达**：
+     * `FF FE` 两字节文件的 `length() != 0`，过得了 `sniff` 的空文件门。
+     */
+    @Test
+    fun `looksLikeText accepts a file that is nothing but a UTF-16 BOM`() {
+        assertTrue(looksLikeText(utf16LeBom))
+        assertTrue(looksLikeText(utf16BeBom))
+        // 奇数尾字节凑不满一个码元，被忽略，同样只剩"只有 BOM"的情形。
+        assertTrue(looksLikeText(utf16LeBom + byteArrayOf(0x41)))
+    }
+
+    /**
      * 空输入判 false。`sniff` 自己会先挡掉空文件，所以这条在当前调用链上不可达——但
      * [looksLikeText] 是 `internal` 的独立判据，比例式 `0 / 0` 会算出 `NaN`，而
      * `NaN < 0.3f` 是 `false`……**恰好**得到正确答案。靠巧合成立的行为必须钉住，
@@ -398,6 +410,28 @@ class TxtParserTest {
         // 归一必须彻底：任何块里残留 `\r` 都会变成排版看不见、字符数却算进锚点的脏字符。
         assertEquals(false, book.blocks.any { it.text.contains('\r') })
         assertEquals("第一章 甲", book.chapters[0].title)
+    }
+
+    /**
+     * **M1 验收护栏（"目录切分合理"）。** 中文网络小说 TXT 里非常主流的一种形态：
+     * 段间空行、标题与正文首行只隔单换行。空行模式会把"标题 + 正文首行"归成同一段，
+     * 段内留着 `\n`；而章节正则以 `.*$` 收尾、`.` 不跨 `\n`——整段失配，全书一章都切不出来，
+     * 目录塌成一条 `第 1 节`。
+     *
+     * 这条走完整的 `parse`，钉住分段与切章两侧合起来的结果。
+     */
+    @Test
+    fun `splits chapters when a heading shares its paragraph with the first body line`() {
+        val file = writeTxt("inline-heading.txt", "第一章 甲\n林冲提着花枪。\n\n第二章 乙\n鲁智深倒拔垂杨柳。")
+
+        val book = parser.parse(file)
+
+        // 块结构不变：标题与正文首行仍是同一个块（本轮刻意不改 splitParagraphs）。
+        assertEquals(2, book.blocks.size)
+        assertEquals("第一章 甲\n林冲提着花枪。", book.blocks[0].text)
+        // 目录必须切出两章，且落在正确的块上。
+        assertEquals(listOf(0, 1), book.chapters.map { it.startBlock })
+        assertEquals(listOf("第一章 甲", "第二章 乙"), book.chapters.map { it.title })
     }
 
     /**

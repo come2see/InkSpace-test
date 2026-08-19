@@ -237,4 +237,91 @@ class ChapterSplitterTest {
     fun `empty input yields no chapters`() {
         assertEquals(emptyList<Chapter>(), ChapterSplitter.split(emptyList()))
     }
+
+    // ---- 段内换行（标题与正文首行同段）-----------------------------------------
+
+    /**
+     * 中文网络小说 TXT 里非常主流的一种形态：**段间空行、标题与正文首行只隔单换行**。
+     * `TxtParser` 的空行模式会把"标题 + 正文首行"切成**同一个段落**，段内留着 `\n`。
+     *
+     * 此前 [ChapterSplitter] 用整段去匹配，而 [HEADING_PATTERNS] 都以 `.*$` 收尾、`.`
+     * 默认不跨 `\n`，于是**整段失配**——不是少切一两章，而是全书一章都切不出来，目录塌成
+     * 一条 `第 1 节` 固定分节回退。M1 的验收标准之一是"目录切分合理"，这条是它的护栏。
+     *
+     * 修法是只用段落**首行**参与判定（块结构一字不动，排版层与硬折行文件都不受影响）。
+     * 第二段刻意在标题后留了尾随空格，用来钉住首行必须 `trim`——否则 `Chapter.title`
+     * 会带着看不见的空格进目录。
+     */
+    @Test
+    fun `treats the first line of a paragraph as the heading`() {
+        val paragraphs = listOf(
+            "第一章 甲\n林冲提着花枪。",
+            "第二章 乙  \n鲁智深倒拔垂杨柳。",
+            "第三章 丙\n武松打虎。",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+
+        assertEquals(listOf("第一章 甲", "第二章 乙", "第三章 丙"), chapters.map { it.title })
+        assertEquals(listOf(0, 1, 2), chapters.map { it.startBlock })
+    }
+
+    /**
+     * 取首行不能削弱 `^` 锚点守卫：首行不以标题词开头，照样不是标题。
+     * （单行版本见 `does not treat a short mid-paragraph mention of 第一章 as a heading`。）
+     */
+    @Test
+    fun `anchor guard still holds for multi-line paragraphs`() {
+        val paragraphs = listOf("他说第一章很好\n然后走了", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    /**
+     * 取首行不能削弱句末标点守卫：判定对象变成首行，守卫也就作用在**首行末尾**。
+     * 这里首行以 `。` 结尾，仍应被拦下。
+     */
+    @Test
+    fun `sentence end guard still holds for multi-line paragraphs`() {
+        val paragraphs = listOf("第三章 我还没写完呢。\n作者留言。", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    /** 取首行不能削弱长度守卫：首行本身就超长，仍应被拦下。 */
+    @Test
+    fun `length guard still holds for multi-line paragraphs`() {
+        val paragraphs = listOf(
+            "第一章的内容其实是从这里才真正开始展开的，作者用了很长的篇幅来铺陈那个雪夜\n（此处省略两千字）",
+            "正文",
+        )
+        val chapters = ChapterSplitter.split(paragraphs)
+        assertEquals(1, chapters.size)
+        assertEquals("第 1 节", chapters[0].title)
+    }
+
+    /**
+     * **已知局限，不是期望行为**——"取首行"引入的新误切形态，如实钉住。
+     *
+     * 硬折行的正文（每行二三十字、段内折行）若恰好满足三个条件，就会被误切成章节：
+     * 首行以编号标题模式开头、首行 ≤ [MAX_HEADING_LENGTH]、且句子的句号落在**下一行**
+     * （于是句末守卫抓不到）。修复前这种形态是被"整段失配"**顺带**挡住的——那不是守卫
+     * 在起作用，只是多行本身让 `.*$` 匹配不上。
+     *
+     * 为什么接受这个交换：按本项目已确立的严重度排序（见 [SENTENCE_END_CHARS] 里对
+     * `两` 漏切的判断），**目录空洞比多一条假条目更糟**。被修掉的 bug 是全书目录塌陷，
+     * 新引入的是特定折行宽度下多一条假条目，方向明确有利。
+     *
+     * 真要收窄，正解是让 [TxtParser] 在分段阶段区分"段内硬折行"与"标题后换行"，
+     * 而不是在这里加更多正则守卫。
+     */
+    @Test
+    fun `KNOWN LIMITATION - hard-wrapped body text starting with a heading pattern is miscut`() {
+        val paragraphs = listOf("第一章讲的是风雪山神庙\n的故事，读起来很有意思。", "正文")
+        val chapters = ChapterSplitter.split(paragraphs)
+
+        // 期望的本该是 1（只有 sentinel），实际是这一段被当成了标题。
+        assertEquals(listOf("第一章讲的是风雪山神庙"), chapters.map { it.title })
+    }
 }
