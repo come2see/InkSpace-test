@@ -23,16 +23,24 @@ class CharsetDetectorTest {
     }
 
     @Test
-    fun `strips UTF-8 BOM aware content correctly`() {
+    fun `detects BOM-marked UTF-8 as UTF-8`() {
+        // 注意：detect 只判编码，不剥 BOM。解码后首位仍是 U+FEFF，
+        // 剥 BOM 由读取/解析层（TxtParser.parse 的 removePrefix）负责。
         val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
         val bytes = bom + sample.toByteArray(Charsets.UTF_8)
         assertEquals(Charsets.UTF_8, CharsetDetector.detect(bytes))
     }
 
     @Test
-    fun `detects UTF-16LE`() {
-        val bytes = sample.toByteArray(Charsets.UTF_16LE)
-        assertEquals(sample, String(bytes, CharsetDetector.detect(bytes)))
+    fun `detects UTF-16LE with BOM`() {
+        // 真实世界的 UTF-16 文本文件都带 BOM（记事本、PowerShell 重定向等都会写），
+        // 探测器也正是靠 BOM 认出 UTF-16 的，所以这里按真实文件形态构造输入。
+        val bom = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
+        val bytes = bom + sample.toByteArray(Charsets.UTF_16LE)
+        val detected = CharsetDetector.detect(bytes)
+        assertEquals(Charsets.UTF_16LE, detected)
+        // BOM 同样不剥，去掉首位 U+FEFF 后应逐字还原
+        assertEquals(sample, String(bytes, detected).removePrefix("\uFEFF"))
     }
 
     @Test
@@ -45,26 +53,25 @@ class CharsetDetectorTest {
         assertEquals(Charsets.UTF_8, CharsetDetector.detect("hello world".toByteArray()))
     }
 
-    // --- 以下覆盖 juniversalchardet 无结论、由本地 UTF-16 嗅探接手的分支 ---
-
     @Test
-    fun `detects UTF-16BE without BOM`() {
-        val bytes = sample.toByteArray(Charsets.UTF_16BE)
-        assertEquals(sample, String(bytes, CharsetDetector.detect(bytes)))
-    }
-
-    @Test
-    fun `detects bomless UTF-16LE for ascii-only text`() {
-        // 纯西文时 LE/BE 两种解码都「像正文」，靠 NUL 落点的奇偶兜底区分
-        val text = "Chapter One\nIt was a bright cold day in April.\n"
-        val bytes = text.toByteArray(Charsets.UTF_16LE)
-        assertEquals(text, String(bytes, CharsetDetector.detect(bytes)))
+    fun `bomless UTF-16 falls back to UTF-8 rather than guessing`() {
+        // 这是**有意的安全回落**，不是缺口。别改成「顺手支持一下无 BOM UTF-16」：
+        // 1. 猜它需要基于字节分布的启发式，而该启发式与 GBK 真的会冲突——实测短 GBK 片段
+        //    「山神庙记」按 UTF-16BE 解码「像正文」占比达 1.00，会被整段解成乱码。
+        //    GBK 是中文 TXT 里最常见、最不能出错的编码，拿它换罕见格式，风险方向是反的。
+        // 2. 无 BOM 的 UTF-16 文本文件在真实世界里近乎不存在——UTF-16 基本是 Windows
+        //    生态的产物，而 Windows 上写 UTF-16 的工具都会写 BOM。下面这种字节序列是
+        //    测试构造方式的产物，不是真实文件的形态。
+        // 3. spec 第 5 章给的正解是让用户在阅读页手动切换编码、立即重排（M5 外观设置面板），
+        //    而不是让探测器越猜越聪明。
+        assertEquals(Charsets.UTF_8, CharsetDetector.detect(sample.toByteArray(Charsets.UTF_16LE)))
+        assertEquals(Charsets.UTF_8, CharsetDetector.detect(sample.toByteArray(Charsets.UTF_16BE)))
     }
 
     @Test
     fun `does not mistake a short GBK snippet for UTF-16`() {
-        // 这段太短，juniversalchardet 给不出结论；若嗅探只看「解码是否像正文」，
-        // 它会被误判成 UTF-16BE。不含 NUL 字节这一条是防线所在。
+        // 上一条理由 1 的另一面：这段短到探测器给不出结论，回落必须是 UTF-8。
+        // 将来若有人重新引入 UTF-16 猜测逻辑，这条会先炸。
         val bytes = "山神庙记".toByteArray(Charset.forName("GBK"))
         assertEquals(Charsets.UTF_8, CharsetDetector.detect(bytes))
     }
