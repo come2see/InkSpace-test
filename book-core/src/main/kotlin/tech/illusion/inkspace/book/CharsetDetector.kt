@@ -8,7 +8,11 @@ import java.nio.charset.StandardCharsets
  * 探测文本字节的字符集。探测不出结果时回落到 UTF-8。
  *
  * **能识别**：
- * - GBK / GB18030（中文 TXT 里最常见，探测器统一报 `GB18030`，可正确解码 GBK 字节）
+ * - GBK / GB18030（简体中文 TXT 里最常见，探测器统一报 `GB18030`，可正确解码 GBK 字节）
+ * - Big5（台港繁体 TXT 的主流编码，探测器实测返回 `BIG5`）。这份能力由 juniversalchardet
+ *   白送，本类没有任何针对性代码；改动探测链路（加编码白名单、加名称映射、换探测库）时
+ *   务必确认它还在，否则繁体书会整本乱码。由测试
+ *   `detects Big5 encoded traditional chinese text` 锁定。
  * - UTF-8（带不带 BOM 都能识别；注意本类**不剥** BOM，见下）
  * - 带 BOM 的 UTF-16LE / UTF-16BE
  * - 纯 ASCII —— 归一为 UTF-8。探测器实测返回 `US-ASCII`，而 ASCII 是 UTF-8 的严格子集，
