@@ -16,10 +16,10 @@ import tech.illusion.inkspace.book.layout.Typography
  * 调用方必须把 [ComposeLineBreaker.textStyle] 的返回值原样用作 `BasicText(style = ...)`，
  * 否则断行与分页立刻分叉。
  *
- * ### 为什么这里不用 `ParagraphStyle`，而用 `\n` 连接块
+ * ### 为什么这里不用 `ParagraphStyle`，而用 `"\n\n"` 连接块
  *
  * 块之间必须硬断行（块 b+1 的首字不得续在块 b 末行的尾巴上）。两种表达方式：给每个块套一层
- * `withStyle(ParagraphStyle(...))`，或把块文本用 `\n` 连起来。本实现选后者，理由：
+ * `withStyle(ParagraphStyle(...))`，或把块文本用换行连起来。本实现选后者，理由：
  *
  * - `\n` 硬断行的语义是本任务**必须**验证的契约（见 [tech.illusion.inkspace.book.layout.LineBreaker]
  *   的三条 `\n` 口径），androidTest 已逐条实测；而"空 `ParagraphStyle` 区间是否一定产生段落边界、
@@ -28,41 +28,54 @@ import tech.illusion.inkspace.book.layout.Typography
  *   换算就等于把样式的真相源一分为二（另一半在 [ComposeLineBreaker.textStyle]），两边一旦漂移，
  *   症状就是"分页与渲染的断行不一致"这种最难查的偏差。
  *
+ * 而且它还多解决一件事：`ParagraphStyle` **根本没有段间距字段**（实测解包 `ui-text-android:1.0.5`
+ * 逐个 `javap`，只有 `textAlign` / `textDirection` / `lineHeight` / `textIndent` / `platformStyle` /
+ * `lineHeightStyle` / `lineBreak` / `hyphens` / `textMotion`），而用换行可以把段间距画成一个真实的行。
+ *
  * 代价（已知边界，见报告）：
- * - 渲染文本比"块文本的拼接"每个块间界**多一个 `\n` 字符**。渲染偏移 → [tech.illusion.inkspace.book.Anchor]
- *   的映射因此不是简单相加，M3 做选区/划线时必须按下面「偏移映射」一节算。
- * - 段落级样式（段首缩进、段前距）**都表达不出来**，而且换用 `ParagraphStyle` 也一样表达不出来
- *   （见下面两节的实测）。
+ * - 渲染文本比"块文本的拼接"每个块间界**多两个 `\n` 字符**。渲染偏移 →
+ *   [tech.illusion.inkspace.book.Anchor] 的映射因此不是简单相加，M3 做选区/划线时必须按下面
+ *   「偏移映射」一节算。
+ * - **段首缩进**表达不出来（理由见下面专门一节），段间距则只能表达"整整一个行高"这一档。
  *
- * ### ⚠️ 调用方契约：[Typography.paragraphSpacingPx] 必须传 `0f`
+ * ### ⚠️ 调用方契约：[Typography.paragraphSpacingPx] 必须等于 `lineHeightPx(typography)`
  *
- * **本实现不绘制段间距**，因为单个 [AnnotatedString] 表达不出"段前距"——这不是选 `\n` 连接带来的
- * 损失：实测解包 `ui-text-android:1.0.5` 逐个 `javap`，`ParagraphStyle` 的字段只有 `textAlign` /
- * `textDirection` / `lineHeight` / `textIndent` / `platformStyle` / `lineHeightStyle` / `lineBreak` /
- * `hyphens` / `textMotion`，**根本没有段间距字段**，改成每块一个 `ParagraphStyle` 同样画不出来。
+ * 本实现把每个块边界画成**恰好一个空行**（块间用 `"\n\n"` 连接），而
+ * [tech.illusion.inkspace.book.layout.Paginator] 按 [Typography.paragraphSpacingPx] 预留高度。
+ * 两者只有在"段间距 == 一个行高"时才逐像素相等：
  *
- * 而 [tech.illusion.inkspace.book.layout.Paginator] **会**为块间距预留高度。于是
- * `paragraphSpacingPx > 0` 时"算的 > 画的"，页底出现预留但未绘制的空白：实测 480px 宽、
- * `paragraphSpacingPx = lineHeightPx = 87` 时，一个 4 行 2 块的页面预留 **435px**、实绘 **348px**，
- * **白扔整整一行**。虽然方向安全（永不溢出），但可用面积被吃掉。
+ * - `spacing == lineHeightPx` ⇒ 预留 == 实绘（实测：900px 宽 / 24px 字 / 视口 600px、30 段落，
+ *   9/9 页 `预留 == 实绘 == 572px`，含每页 4 段的多块页面）；
+ * - `spacing < lineHeightPx`（含 `0f`）⇒ 实绘 **>** 预留 ⇒ **页底溢出**；
+ * - `spacing > lineHeightPx` ⇒ 实绘 < 预留 ⇒ 白扔空白。
  *
- * 所以 `paragraphSpacingPx` **约定为 0**，让"算的 = 画的"逐像素成立。这条约定由 androidTest 的两条
- * 用例守着：`renderedHeightEqualsPaginatorReservedHeight`（spacing = 0 时逐像素相等）与
- * `paragraphSpacingIsReservedButNotRenderedKnownLimitation`（spacing > 0 时实绘 < 预留，把缺口钉成
- * 可见的、权衡过的事实而不是遗漏）。定义 `defaultTypography` 的 Task 11 必须传 `0f`。
+ * **分页与渲染都不会因此报错**，所以这条约束不能靠注释维持。取得自洽 [Typography] 的唯一正确入口是
+ * [ComposeLineBreaker.withBlankLineParagraphSpacing]——它把这条耦合变成一次显式调用，绕过它就必须
+ * 自己写 `copy(paragraphSpacingPx = …)`，那是一个 code review 能看见的动作。
  *
- * ### ⚠️ 由此产生的已知缺口：段落边界视觉上不可辨（M1）
+ * 两条哨兵：`renderedHeightEqualsPaginatorReservedHeight`（经 helper 对齐时逐像素相等，覆盖多块多页）
+ * 与 `paragraphSpacingMustEqualLineHeightKnownLimitation`（偏离时预留 != 实绘，两个方向都测）。
  *
- * 段间距为 0、又没有段首缩进，于是**末行恰好排满的段落，读者无法判断段落是否结束**。
- * 两条实测可行的补法都不能由本函数单方面选定，已升级给协调者裁决（见报告 R1-3）：
+ * ### ⚠️ 为什么**不用** `TextStyle.textIndent` 做段首缩进（两条独立理由，都已实测）
  *
- * 1. **段首缩进走 `TextStyle.textIndent`——已实测不可行。** 缩进按"每个硬断行段的首行"生效，而
- *    `breakLines` 量整块、本函数量页内片段，跨页续排的片段两边判断相反，
- *    实测 900px/24px 下 **14 页里 12 页溢出**（分页 13 行 vs 渲染 14 行）。要做对，得把片段再按硬
- *    断行切块、逐块套 `ParagraphStyle` 并按"是否紧跟 `\n`"决定缩进——那是一次真正的重构。
- * 2. **块间改用 `"\n\n"` 把段间距画成一个空行——已实测逐像素相等**（9/9 页 预留 == 实绘 == 572px，
- *    含每页 4 段的多块页面），且**没有**跨页续排问题。代价是要求
- *    `paragraphSpacingPx == lineHeightPx`（整行粒度的隐式耦合）。
+ * 首行缩进看起来是更地道的中文排版做法，`TextStyle` 也确实有 `textIndent`，而且它在 `\n` 连接的整页上
+ * 逐段生效。**但它不能用**，两条理由各自独立成立：
+ *
+ * 1. **粒度不匹配 ⇒ 分页与渲染系统性不一致。** 缩进的语义锚定在"每个硬断行段的首行"，而
+ *    [ComposeLineBreaker.breakLines] 量的是**整块**、本函数量的是**页内片段**：跨页续排的片段在分页
+ *    眼里是"续行、不缩进"，在渲染眼里却是"段首、要缩进"，断点整体前移、多挤出一行。
+ *    实测 900px 宽 / 24px 字 / 视口 600px 的一段长文：**14 页里 12 页页底溢出**
+ *    （分页 13 行 vs 渲染 14 行，渲染高 616px > 视口 600px）。只有块首那一页和有余量的末页是对的，
+ *    而长章节里绝大多数页都是跨页续排。**参数写在共享 `textStyle` 上救不了这个问题**——
+ *    共享的是参数，不一致的是测量对象。
+ * 2. **它分不清"块边界的 `\n`"和"段内的 `\n`"。** 缩进按硬断行段生效，所以块内换行之后那一行**也会
+ *    被缩进**（实测 480px 宽 / 48px 字：无缩进每行 10 字，加 2 字缩进后 `\n` 之后那一行同样只剩 8 字）。
+ *    而 `Block.text` 的段内 `\n` 来自"用空行分段、但段落内部硬换行"的 TXT（见
+ *    `TxtParser.splitParagraphs`），那是**软换行、不是新段落**，缩进它在视觉上就是错的。
+ *    这条比第 1 条更根本：即使有人把粒度问题修好了，这条仍然成立。
+ *
+ * 要做首行缩进，得把片段再按硬断行切块、逐块套 `ParagraphStyle` 并按"是否紧跟 `\n`"决定缩进，
+ * 同时先验证"空 `ParagraphStyle` 区间也产出一行"（孤立空行片段会退化成空区间）。那是一次真正的重构。
  *
  * ### 行尾 `\n` 会被去掉一个
  *
@@ -74,15 +87,16 @@ import tech.illusion.inkspace.book.layout.Typography
  * 去掉一个而不是全部：片段 `"甲\n\n"` 分页时是 2 行（`"甲\n"` 与 `"\n"`），去掉末尾一个得
  * `"甲\n"`，渲染仍是 2 行（"甲" + 一个空行），与分页一致；全部去掉就只剩 1 行，空行没了。
  *
- * 这一步与块间的 `\n` 连接符**都是承重的**，各有哨兵：去掉去尾 ⇒
- * `renderedPageHasExactlyThePaginatedLineCount` 在 `rendered="路。\n"` 那一页报"1 行变 2 行"；
- * 去掉连接符 ⇒ 同一条用例在 `rendered="块。单"` 那一页报"2 行变 1 行"（两个块被并进了一行）。
+ * 这一步与块间的 `"\n\n"` 连接符**都是承重的**，各有哨兵（实测红集合见报告 R2-4 的变异矩阵）：
+ * 去掉去尾、或把连接符改回单个 `\n`、或整条删掉，都会打红
+ * `renderedHeightEqualsPaginatorReservedHeight` 与 `renderedPageHasExactlyThePaginatedLineCount`。
  *
  * ### 偏移映射（给 M3 的选区/划线）
  *
  * 设本页的块片段依次为 `s0, s1, …`（已按上面规则去掉行尾 `\n`），则片段 `si` 的第一个字符在返回值
- * 中的偏移是 `Σ(j<i) (si.length + 1)`。反向映射时注意：被去掉的那个 `\n` 在块里真实存在、占一个
- * 锚点字符位，但在渲染文本里不存在。
+ * 中的偏移是 `Σ(j<i) (sj.length + 2)`——`+2` 是那个 `"\n\n"` 连接符。反向映射时注意两件事：
+ * 连接符的两个字符在块里**都不存在**（它们是渲染层加的），而被去掉的那个行尾 `\n` 在块里**真实存在**、
+ * 占一个锚点字符位却不在渲染文本里。
  *
  * ### [typography] 目前未被使用
  *
@@ -110,7 +124,13 @@ fun renderPage(
 
         val text = blocks.getOrNull(blockIndex)?.text
         if (text != null) {
-            if (!firstSegment) append('\n')
+            // 块边界画成**恰好一个空行**：`"\n\n"` 里第一个 `\n` 结束上一段的末行、第二个 `\n` 自成
+            // 一个空行。这个空行就是段间距的实体，所以它要求
+            // `paragraphSpacingPx == lineHeightPx`（见 KDoc「调用方契约」）。
+            //
+            // **页首不加**，与 `Paginator` 里 `if (current.isNotEmpty())` 才累加段间距一一对应：
+            // 页首那一块在分页时没有被预留段间距，这里也就不能画。两边都是"块段数 - 1"份。
+            if (!firstSegment) append("\n\n")
             firstSegment = false
             append(segmentText(text, lines[i], lines[j]))
         }
@@ -126,7 +146,7 @@ fun renderPage(
  * 断行器的返回值。越界只会在这里 `substring` 时才崩，所以兜在这里——渲染宁可少画几个字，
  * 也不该让阅读页闪退。
  *
- * **这层 clamp 没有哨兵**：删掉它 androidTest 11 条全绿，因为真实断行器 + `Paginator` 产出的
+ * **这层 clamp 没有哨兵**：删掉它 androidTest 15 条全绿，因为真实断行器 + `Paginator` 产出的
  * `LineBox` 从不越界（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已经证明了这一点）。
  * 它防的是"将来某个 LineBox 来源不再守契约"，不是当前存在的 bug。
  */

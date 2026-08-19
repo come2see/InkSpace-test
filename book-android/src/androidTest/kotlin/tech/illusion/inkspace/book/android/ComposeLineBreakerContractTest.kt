@@ -243,10 +243,10 @@ class ComposeLineBreakerContractTest {
 
     @Test
     fun renderedPageHasExactlyThePaginatedLineCount() {
-        // 这条是把 Task 7 的分页结果与 Task 8 的渲染串起来的唯一端到端断言：整页合成的
-        // AnnotatedString 用同一份 textStyle、同一个宽度测量出来的行数，必须等于该页的 LineBox 数。
-        // 多一行就溢出页底，少一行就丢内容。
-        val ty = typography()
+        // 把 Task 7 的分页结果与 Task 8 的渲染串起来的端到端断言。`renderPage` 用 "\n\n" 连接块，
+        // 所以每个块边界会多出**一个空行**——那正是段间距的实体。因此期望行数是
+        // `LineBox 数 + (块段数 - 1)`，两边都用 helper 对齐过的 typography。
+        val ty = breaker.withBlankLineParagraphSpacing(typography())
         val paginator = Paginator(breaker)
         var pagesChecked = 0
         var multiBlockPagesChecked = 0
@@ -264,10 +264,11 @@ class ComposeLineBreakerContractTest {
                         constraints = Constraints(maxWidth = width.toInt()),
                         density = density,
                     )
+                    val runs = blockRunsOf(page)
                     assertEquals(
                         "viewport=${width}x$height page=$pageIndex 渲染行数与分页行数不一致；" +
                             "rendered=${rendered.text.debug()}",
-                        page.lines.size,
+                        page.lines.size + (runs - 1),
                         layout.lineCount,
                     )
                     // 渲染高度不得超过视口高度——这才是"页底不溢出"本身。唯一的例外是视口比一个行高
@@ -275,17 +276,18 @@ class ComposeLineBreakerContractTest {
                     if (page.lines.size > 1) {
                         assertTrue(
                             "viewport=${width}x$height page=$pageIndex 渲染高度 ${layout.size.height} " +
-                                "超过视口高度（行数 ${page.lines.size}，lineHeightPx=${breaker.lineHeightPx(ty)}）",
+                                "超过视口高度（行数 ${page.lines.size}，段数 $runs，" +
+                                "lineHeightPx=${breaker.lineHeightPx(ty)}）",
                             layout.size.height <= height,
                         )
                     }
                     pagesChecked++
-                    if (page.lines.map { it.blockIndex }.distinct().size > 1) multiBlockPagesChecked++
+                    if (runs > 1) multiBlockPagesChecked++
                 }
             }
         }
         assertTrue("没有检查到任何页面", pagesChecked > 10)
-        assertTrue("没有检查到跨块的页面，块间 \\n 连接等于没测", multiBlockPagesChecked > 0)
+        assertTrue("没有检查到跨块的页面，块间 \\n\\n 连接等于没测", multiBlockPagesChecked > 0)
     }
 
     @Test
@@ -330,7 +332,10 @@ class ComposeLineBreakerContractTest {
      */
     @Test
     fun renderedHeightEqualsPaginatorReservedHeight() {
-        val ty = typography(paragraphSpacingPx = 0f)
+        // `Paginator` 为每页预留 `行数 × lineHeightPx + (块段数 - 1) × paragraphSpacingPx`。
+        // 经 withBlankLineParagraphSpacing 对齐后（spacing == lineHeightPx），渲染高度必须与预留
+        // **逐像素相等**——不是"不超过"：少一像素说明有内容没画出来，多一像素就是页底溢出。
+        val ty = breaker.withBlankLineParagraphSpacing(typography())
         val lineHeight = breaker.lineHeightPx(ty)
         var multiBlockPages = 0
         var checked = 0
@@ -339,7 +344,8 @@ class ComposeLineBreakerContractTest {
                 val pages = Paginator(breaker)
                     .paginate(FIXTURE_BLOCKS, FIXTURE_BLOCKS.indices, Viewport(width, height), ty)
                 pages.forEachIndexed { pageIndex, page ->
-                    val reserved = page.lines.size * lineHeight
+                    val runs = blockRunsOf(page)
+                    val reserved = page.lines.size * lineHeight + (runs - 1) * ty.paragraphSpacingPx
                     val rendered = measurer.measure(
                         text = renderPage(page, FIXTURE_BLOCKS, ty),
                         style = breaker.textStyle(ty),
@@ -347,62 +353,133 @@ class ComposeLineBreakerContractTest {
                         density = density,
                     ).size.height
                     assertEquals(
-                        "viewport=${width}x$height page=$pageIndex：spacing=0 时渲染高必须等于预留高" +
-                            "（行数 ${page.lines.size}，lineHeightPx=$lineHeight）",
+                        "viewport=${width}x$height page=$pageIndex：渲染高必须等于预留高" +
+                            "（行数 ${page.lines.size}，段数 $runs，lineHeightPx=$lineHeight）",
                         reserved,
                         rendered.toFloat(),
                         0.001f,
                     )
                     checked++
-                    if (blockRunsOf(page) > 1) multiBlockPages++
+                    if (runs > 1) multiBlockPages++
                 }
             }
         }
         assertTrue("没有检查到任何页面", checked > 10)
-        assertTrue("没有检查到跨块页面，块段计数那一项等于没测", multiBlockPages > 0)
+        assertTrue("没有检查到跨块页面，段间距那一项等于没测", multiBlockPages > 0)
+
+        // 再跑一遍生产量级的**多块多页**配置（正文区 900px、字号 24px、视口 600px、30 个段落）。
+        // 上面那个小视口网格容易让每页只有一两段；这一组每页 4 段、共 9 页，是段间距真正被反复累加的
+        // 场景，也是当初选定 "\n\n" 方案的那组实测数据。
+        val prodTy = breaker.withBlankLineParagraphSpacing(
+            Typography(24f, 1.8f, 0f, "system"),
+        )
+        val prodLineHeight = breaker.lineHeightPx(prodTy)
+        val prodBlocks: List<Block> = List(30) { Paragraph("柳暗花明又一村，山重水复疑无路。".repeat(6)) }
+        val prodPages = Paginator(breaker)
+            .paginate(prodBlocks, prodBlocks.indices, Viewport(900f, 600f), prodTy)
+        assertTrue("生产量级配置应产出多页，实际 ${prodPages.size} 页", prodPages.size >= 5)
+        var prodMultiBlock = 0
+        prodPages.forEachIndexed { pageIndex, page ->
+            val runs = blockRunsOf(page)
+            val reserved = page.lines.size * prodLineHeight + (runs - 1) * prodTy.paragraphSpacingPx
+            val rendered = measurer.measure(
+                text = renderPage(page, prodBlocks, prodTy),
+                style = breaker.textStyle(prodTy),
+                constraints = Constraints(maxWidth = 900),
+                density = density,
+            ).size.height
+            Log.i(TAG, "[prod] page$pageIndex lines=${page.lines.size} runs=$runs 预留=$reserved 实绘=$rendered")
+            assertEquals(
+                "生产量级 page=$pageIndex：渲染高必须等于预留高（行数 ${page.lines.size}，段数 $runs）",
+                reserved,
+                rendered.toFloat(),
+                0.001f,
+            )
+            assertTrue("生产量级 page=$pageIndex 渲染高 $rendered 超过视口 600", rendered <= 600)
+            if (runs > 1) prodMultiBlock++
+        }
+        assertTrue("生产量级配置没有产生跨块页面，这一组等于没测", prodMultiBlock >= 5)
     }
 
     /**
-     * **KNOWN LIMITATION（已知缺口，非遗漏）**：`paragraphSpacingPx > 0` 时 `Paginator` 会为块间距
-     * 预留高度，而 `renderPage` 画不出来（单个 `AnnotatedString` 表达不出段前距；实测 `ParagraphStyle`
-     * 里根本没有段间距字段）。于是"预留 > 实绘"，页底出现预留但未绘制的空白。
+     * **KNOWN LIMITATION（已知约束，非 bug）**：`renderPage` 只能把段间距画成**恰好一个空行**，
+     * 所以 `paragraphSpacingPx` 必须等于 `lineHeightPx`。偏离这条约束时"预留 != 实绘"，而且
+     * **两个方向都不报错**：
      *
-     * 方向是安全的（永不溢出），但可用面积被吃掉。本用例把这个缺口**钉成可见的事实**：一旦将来有人
-     * 让 `renderPage` 真的画出了段间距，这条会变红，提醒他同时删掉这条用例与 `paragraphSpacingPx`
-     * 必须为 0 的调用方契约。
+     * - `spacing < lineHeightPx`（含 `0f`）⇒ 实绘 **>** 预留 ⇒ **页底溢出**；
+     * - `spacing > lineHeightPx` ⇒ 实绘 < 预留 ⇒ 白扔空白。
+     *
+     * 正确取值路径是 [ComposeLineBreaker.withBlankLineParagraphSpacing]。本用例把这条约束钉成可见的
+     * 事实：将来若有人让 `renderPage` 能画出任意段间距，这条会变红，提醒他一并删掉这条用例与
+     * `withBlankLineParagraphSpacing` 的强制性说明。
      */
     @Test
-    fun paragraphSpacingIsReservedButNotRenderedKnownLimitation() {
-        val lineHeight = breaker.lineHeightPx(typography())
-        val ty = typography(paragraphSpacingPx = lineHeight)
+    fun paragraphSpacingMustEqualLineHeightKnownLimitation() {
+        val base = typography()
+        val lineHeight = breaker.lineHeightPx(base)
         val blocks: List<Block> = listOf(Paragraph("甲".repeat(12)), Paragraph("乙".repeat(12)))
-        val pages = Paginator(breaker).paginate(blocks, 0..1, Viewport(480f, 1000f), ty)
-        var sawGap = false
-        pages.forEach { page ->
-            val runs = blockRunsOf(page)
-            val reserved = page.lines.size * lineHeight + (runs - 1) * lineHeight
-            val rendered = measurer.measure(
-                text = renderPage(page, blocks, ty),
-                style = breaker.textStyle(ty),
-                constraints = Constraints(maxWidth = 480),
-                density = density,
-            ).size.height
-            Log.i(TAG, "[KNOWN LIMITATION] runs=$runs 预留=$reserved 实绘=$rendered")
-            if (runs > 1) {
-                assertTrue(
-                    "跨块页面上 spacing 必须表现为'预留 > 实绘'；预留=$reserved 实绘=$rendered",
-                    rendered < reserved,
-                )
+        var sawOverflow = false
+        var sawSlack = false
+        // spacing = 0（偏小）与 2 × lineHeight（偏大），各自代表一个方向。
+        for (spacing in listOf(0f, 2f * lineHeight)) {
+            val ty = base.copy(paragraphSpacingPx = spacing)
+            val pages = Paginator(breaker).paginate(blocks, 0..1, Viewport(480f, 1000f), ty)
+            pages.forEach { page ->
+                val runs = blockRunsOf(page)
+                if (runs <= 1) return@forEach
+                val reserved = page.lines.size * lineHeight + (runs - 1) * spacing
+                val rendered = measurer.measure(
+                    text = renderPage(page, blocks, ty),
+                    style = breaker.textStyle(ty),
+                    constraints = Constraints(maxWidth = 480),
+                    density = density,
+                ).size.height
+                Log.i(TAG, "[KNOWN LIMITATION] spacing=$spacing runs=$runs 预留=$reserved 实绘=$rendered")
+                // 实绘恒等于"行数 + 空行数"个行高，与 spacing 无关——这正是"只能画一个空行"的表现。
                 assertEquals(
-                    "缺口应恰好等于未绘制的那 (runs-1) 份段间距",
-                    (runs - 1) * lineHeight,
-                    reserved - rendered,
+                    "spacing=$spacing：实绘恒为 (行数 + 段数-1) × lineHeightPx，与 spacing 无关",
+                    (page.lines.size + runs - 1) * lineHeight,
+                    rendered.toFloat(),
                     0.001f,
                 )
-                sawGap = true
+                if (spacing < lineHeight) {
+                    assertTrue("spacing=$spacing 偏小时实绘必须 > 预留；预留=$reserved 实绘=$rendered", rendered > reserved)
+                    sawOverflow = true
+                } else {
+                    assertTrue("spacing=$spacing 偏大时实绘必须 < 预留；预留=$reserved 实绘=$rendered", rendered < reserved)
+                    sawSlack = true
+                }
             }
         }
-        assertTrue("fixture 没有产生跨块页面，这条 KNOWN LIMITATION 等于没测", sawGap)
+        assertTrue("没有走到'偏小 ⇒ 溢出'那个方向", sawOverflow)
+        assertTrue("没有走到'偏大 ⇒ 白扔空白'那个方向", sawSlack)
+    }
+
+    /** 钉住 helper 本身：它必须把段间距对齐成实测行高，且与传入的 spacing 无关。 */
+    @Test
+    fun blankLineParagraphSpacingEqualsMeasuredLineHeight() {
+        for (base in listOf(
+            typography(),
+            typography(fontSizePx = 24f, lineSpacingMultiplier = 1.8f),
+            typography(fontSizePx = 33f, lineSpacingMultiplier = 1.5f),
+        )) {
+            for (seed in listOf(0f, 7f, 999f)) {
+                val aligned = breaker.withBlankLineParagraphSpacing(base.copy(paragraphSpacingPx = seed))
+                assertEquals(
+                    "helper 必须把 spacing 对齐成实测行高；base=$base seed=$seed",
+                    breaker.lineHeightPx(base),
+                    aligned.paragraphSpacingPx,
+                    0.001f,
+                )
+                // 其余字段必须原样保留，否则会静默换掉字号/行距/缓存 key。
+                assertEquals(base.fontSizePx, aligned.fontSizePx, 0f)
+                assertEquals(base.lineSpacingMultiplier, aligned.lineSpacingMultiplier, 0f)
+                assertEquals(base.fontFamilyId, aligned.fontFamilyId)
+            }
+        }
+        // 对齐后的 Typography 必须是不动点：再对齐一次不变。
+        val once = breaker.withBlankLineParagraphSpacing(typography())
+        assertEquals(once, breaker.withBlankLineParagraphSpacing(once))
     }
 
     // ---------------------------------------------------------------- 非整数视口宽

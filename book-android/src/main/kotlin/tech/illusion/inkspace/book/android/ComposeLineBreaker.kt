@@ -35,10 +35,10 @@ import java.util.concurrent.ConcurrentHashMap
  * 2. `lineHeightStyle.trim = Trim.None` —— **承重**。删掉它（退回默认的 `Trim.Both`）实测把
  *    **首行**行距变成 69.0px 而其余行仍是 87.0px，`lineHeightIsConstantAcrossFontFallback` 立刻变红。
  * 3. `platformStyle = PlatformTextStyle(includeFontPadding = false)` —— **实测冗余，无哨兵**。
- *    删掉它 11 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
+ *    删掉它 15 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
  *    保留它只为在将来有人改动 `trim` 时不必同时想起这一条，**不要把它当成行高常量性的防线**。
  * 4. `lineBreak = LineBreak.Simple` —— **实测冗余，无哨兵**。改成 `LineBreak.Paragraph`
- *    （balanced/strict）或整条删掉都是 11 条全绿。原因是块之间已经用 `\n` 硬断行隔开，
+ *    （balanced/strict）或整条删掉都是 15 条全绿。原因是块之间已经用 `"\n\n"` 硬断行隔开，
  *    而 Android 的断行策略只在两个 `\n` 之间生效，所以"单独量一块"与"在整页里量同一块"本来就
  *    等价，不依赖贪心策略。（策略本身**确实**会改变断点：同一段拉丁文在 460px 宽下 `Simple` 给
  *    `[20, 40, 58, …]`、`Paragraph` 给 `[16, 31, 50, …]`，只是分页与渲染共用同一份样式，一起变，
@@ -74,10 +74,10 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * ### ⚠️ 两条调用方契约
  *
- * 1. **[Typography.paragraphSpacingPx] 必须传 `0f`。** 渲染层 [renderPage] 画不出段间距（`ParagraphStyle`
- *    里根本没有段间距字段，实测），而 `Paginator` 会为它预留高度，于是 `> 0` 时页底出现预留但未绘制的
- *    空白（实测最坏白扔整整一行）。完整说明与两条哨兵用例见 [renderPage] 的 KDoc。
- *    **代价是段落边界目前在视觉上不可辨**（既无段间距、也无段首缩进），这是 M1 的已知缺口。
+ * 1. **[Typography.paragraphSpacingPx] 必须等于 [lineHeightPx]，走 [withBlankLineParagraphSpacing] 取值。**
+ *    [renderPage] 把每个块边界画成**恰好一个空行**，而 `Paginator` 按 `paragraphSpacingPx` 预留高度；
+ *    只有"段间距 == 一个行高"时两者才逐像素相等（偏小 ⇒ 页底溢出，偏大 ⇒ 白扔空白，**两者都不报错**）。
+ *    段首缩进则**做不到**，理由见 [renderPage] 的 KDoc「为什么不用 textIndent」一节。
  * 2. **传给 [breakLines] 的 `maxWidthPx` 与传给 `BasicText` 的宽度约束必须是同一个整数。**
  *    [safeMaxWidth] 对宽度做的是 `toInt()` **截断**：分页在 `floor(w)` 上断行，而渲染若拿到未截断的
  *    `w`，两边的断点会错位——不溢出，但逐行文本与 `LineBox` 切片对不上，锚点与选区随之错。
@@ -139,7 +139,7 @@ class ComposeLineBreaker(
      * - **不对返回值做 clamp。** 契约第 4 条（元素落在 `0..text.length`）由 androidTest 断言，而不是
      *   在这里静默修正——clamp 会把"平台给了越界值"这种真问题压成"内容被静默丢一段"。渲染层
      *   [renderPage] 自己做了安全 `substring`，所以越界不会导致崩溃。
-     * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 11 条用例全绿：真实 Compose 的
+     * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 15 条用例全绿：真实 Compose 的
      *   末行 end 恒等于 `text.length`（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已在 8 个
      *   fixture × 4 个宽度上验证）。留着只为兜住"将来某个 overflow/maxLines 组合导致截断"。
      */
@@ -180,6 +180,33 @@ class ComposeLineBreaker(
      */
     override fun lineHeightPx(typography: Typography): Float =
         measuredLineHeights.getOrPut(typography) { measureLineHeight(typography) }
+
+    /**
+     * 把 [Typography.paragraphSpacingPx] 对齐成**恰好一个空行**，也就是 [lineHeightPx] 的实测值。
+     *
+     * **这是取得可用 [Typography] 的唯一正确入口**，不是可选的便利方法。[renderPage] 把每个块边界画成
+     * 一个真实的空行（块间用 `"\n\n"` 连接），而
+     * [Paginator][tech.illusion.inkspace.book.layout.Paginator] 按 `paragraphSpacingPx` 预留高度；
+     * 两者只有在"段间距 == 一个行高"时才逐像素相等。差一点就是页底溢出（间距偏小）或白扔空白
+     * （间距偏大），而且**分页与渲染都不会报错**。
+     *
+     * 之所以做成具名函数而不是在 KDoc 里写一句"请让 spacing 等于 lineHeight"：注释拦不住任何人，
+     * 而这条路径让调用方**无法在不知道这条约束的情况下拿到一个自洽的 [Typography]**——
+     * 想绕过它就必须自己写 `copy(paragraphSpacingPx = …)`，那是一个显式的、能被 code review 看见的动作。
+     *
+     * 用法（Task 11 定义 `defaultTypography` 时）：
+     * ```
+     * val typography = breaker.withBlankLineParagraphSpacing(
+     *     Typography(fontSizePx = 24f, lineSpacingMultiplier = 1.8f, paragraphSpacingPx = 0f, fontFamilyId = "system")
+     * )
+     * ```
+     * 传进去的 `paragraphSpacingPx` 是多少无关紧要，会被覆盖。
+     *
+     * 注意返回值**依赖实测行高**，因此换字号/行距/字体后必须**重新调用**——不能缓存一份
+     * [Typography] 然后只改字号。由 `blankLineParagraphSpacingEqualsMeasuredLineHeight` 钉住。
+     */
+    fun withBlankLineParagraphSpacing(typography: Typography): Typography =
+        typography.copy(paragraphSpacingPx = lineHeightPx(typography))
 
     /**
      * 用一个两行探针实测逐行间距。探针用 `\n` 硬断行而不是靠宽度折行——两者给出的间距相同
