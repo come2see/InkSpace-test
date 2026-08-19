@@ -41,6 +41,12 @@ data class LineBox(val blockIndex: Int, val startChar: Int, val endChar: Int)
  *    - **按章分页**：`paginate(blocks, 1..2, …)` 的第 0 页从 `Anchor(1, 0)` 开始，传入
  *      `Anchor(0, 0)` / `Anchor(0, 5)`（上一章的位置）即为 -1。这是 M1 的常规路径，不是边缘情形。
  *    - **章首是零长度块**：见下面第 2 条。
+ *
+ *    **`coerceAtLeast(0)` 只挡这一个方向。** 反方向那个坑它挡不住，而且不在本文件里：视口病态或
+ *    内容退化时 [Paginator.paginate] 返回**单空页**，其 [startAnchor] 退化为 `Anchor.START`，
+ *    于是**任何**已存锚点都满足 `startAnchor <= anchor`，`indexOfLast` 返回**貌似合法的 0**——
+ *    读回来的锚点是 `Anchor(0, 0)`，持久化下去阅读位置就静默退回全书开头。必须按
+ *    [Paginator.paginate] KDoc 的"单空页不是一个位置"一节先识别并跳过这种页面列表。
  * 1. **要持久化的是 [startAnchor]，不是 [endAnchor]。** 在块边界上 `endAnchor` 等于
  *    `Anchor(b, len_b)`，严格小于下一页的 `Anchor(b + 1, 0)`，用它去 `indexOfLast` 会定位到
  *    **上一页**（表现为"重开 App 退了一页"）。
