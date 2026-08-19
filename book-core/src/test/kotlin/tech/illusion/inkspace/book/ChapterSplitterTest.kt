@@ -302,26 +302,77 @@ class ChapterSplitterTest {
     }
 
     /**
-     * **已知局限，不是期望行为**——"取首行"引入的新误切形态，如实钉住。
+     * **已知局限，不是期望行为**——"取首行"把三道守卫的作用域从"段"收窄到"首行"，
+     * 丢掉的那块覆盖在这里如实钉住。
      *
-     * 硬折行的正文（每行二三十字、段内折行）若恰好满足三个条件，就会被误切成章节：
-     * 首行以编号标题模式开头、首行 ≤ [MAX_HEADING_LENGTH]、且句子的句号落在**下一行**
-     * （于是句末守卫抓不到）。修复前这种形态是被"整段失配"**顺带**挡住的——那不是守卫
-     * 在起作用，只是多行本身让 `.*$` 匹配不上。
+     * 误切条件是：首行以某条 [HEADING_PATTERNS] 开头、首行 ≤ [MAX_HEADING_LENGTH]、
+     * 且**首行末字不在** [SENTENCE_END_CHARS] 里。注意第三条——它不是"句号落在下一行"：
+     * 硬折行断在**逗号**处（下面第二组）一样误切，而断在逗号或无标点处比断在句号处常见得多。
+     * 中英文模式**都**中招（下面第三组）。
      *
-     * 为什么接受这个交换：按本项目已确立的严重度排序（见 [SENTENCE_END_CHARS] 里对
-     * `两` 漏切的判断），**目录空洞比多一条假条目更糟**。被修掉的 bug 是全书目录塌陷，
-     * 新引入的是特定折行宽度下多一条假条目，方向明确有利。
+     * **不要照抄一句被推翻的旧理由**：这一段早期写着"修复前是被整段失配顺带挡住的，
+     * 不是守卫在起作用"。实测推翻——第一组 fixture 整段 24 字、末字 `。`，修复前**先短路
+     * 在设计好的段级句末守卫上，正则根本没被求值**。完整论证见 `ChapterSplitter.firstLineOf`
+     * 的 KDoc。
      *
-     * 真要收窄，正解是让 [TxtParser] 在分段阶段区分"段内硬折行"与"标题后换行"，
+     * 为什么仍然接受这个交换：按本项目已确立的严重度排序（见 [SENTENCE_END_CHARS] 里对
+     * `两` 漏切的判断），**目录空洞比多一条假条目更糟**。被修掉的是全书目录塌陷，代价是
+     * "首行恰好以标题模式开头"这个稀有前提下多几条假条目。
+     *
+     * 真要收窄，正解是让 `TxtParser` 在分段阶段区分"段内硬折行"与"标题后换行"，
      * 而不是在这里加更多正则守卫。
      */
     @Test
     fun `KNOWN LIMITATION - hard-wrapped body text starting with a heading pattern is miscut`() {
-        val paragraphs = listOf("第一章讲的是风雪山神庙\n的故事，读起来很有意思。", "正文")
-        val chapters = ChapterSplitter.split(paragraphs)
+        // 一、折在无标点处：整段末字是 `。`，修复前由段级句末守卫拦下
+        assertEquals(
+            listOf("第一章讲的是风雪山神庙"),
+            ChapterSplitter.split(listOf("第一章讲的是风雪山神庙\n的故事，读起来很有意思。", "正文"))
+                .map { it.title },
+        )
 
-        // 期望的本该是 1（只有 sentinel），实际是这一段被当成了标题。
-        assertEquals(listOf("第一章讲的是风雪山神庙"), chapters.map { it.title })
+        // 二、折在逗号处：首行末字 `，` 不在句末守卫集合里，同样误切。
+        //     这才是硬折行的常见形态——真实条件是"首行末字不是句末标点"。
+        assertEquals(
+            listOf("第一章讲的是风雪山神庙，"),
+            ChapterSplitter.split(listOf("第一章讲的是风雪山神庙，\n的故事。", "正文")).map { it.title },
+        )
+
+        // 三、英文编号模式同样受影响，不只是中文。
+        assertEquals(
+            listOf("Chapter 1 was the best of"),
+            ChapterSplitter.split(listOf("Chapter 1 was the best of\ntimes, it was the worst.", "body"))
+                .map { it.title },
+        )
+    }
+
+    /**
+     * **已知局限：标题不在段落首行则永久不可见。** 这是"只看首行"的**结构性上界**，
+     * 不是可以靠加守卫补上的漏洞——将来在 [ChapterSplitter] 里加多少模式都不会覆盖它。
+     * 修复前同样漏切（整段失配），不是取首行引入的回归，但取首行把它固化成了设计约束。
+     *
+     * 正解在**分段阶段**：让 `TxtParser` 区分"段内硬折行"与"标题后换行"。
+     */
+    @Test
+    fun `KNOWN LIMITATION - a heading that is not on the first line is never seen`() {
+        val chapters = ChapterSplitter.split(listOf("上一章完\n第二章 乙", "正文"))
+
+        // 一条 sentinel 都没有：没找到任何标题 → 走固定分节回退。
+        assertEquals(listOf("第 1 节"), chapters.map { it.title })
+        assertEquals(listOf(0), chapters.map { it.startBlock })
+    }
+
+    /**
+     * **已知局限：[MAX_HEADING_LENGTH] 的段级覆盖也随取首行一起丢了**——丢的不止句末守卫一处。
+     *
+     * 这一例本身是**期望行为**（标题后紧跟一大段正文，理应切出章节），列在这里是为了把
+     * "覆盖面缩了哪些"记全：整段 506 字远超 30，修复前长度守卫会拦下整段，修复后按首行判定即通过。
+     */
+    @Test
+    fun `length guard no longer applies to the whole paragraph`() {
+        val longBody = "正".repeat(500)
+        val chapters = ChapterSplitter.split(listOf("第一章 甲\n$longBody", "正文"))
+
+        assertEquals(listOf("第一章 甲"), chapters.map { it.title })
     }
 }
