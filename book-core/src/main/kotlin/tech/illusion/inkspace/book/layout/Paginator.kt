@@ -31,6 +31,21 @@ class Paginator(private val breaker: LineBreaker) {
      *
      * 超出 `blocks.indices` 的下标被静默跳过（区间先 clamp 再遍历），方便调用方直接传
      * "当前章 ± 1 章"的粗范围。
+     *
+     * ### 单空页不是一个位置（调用方必读）
+     *
+     * 满足 `pages.size == 1 && pages[0].lines.isEmpty()` 时，返回的列表**不代表任何位置**：
+     * **不得据此持久化锚点、不得把它当作 page 0**，应等下一次真实视口到达后重新分页。
+     *
+     * 这与 [Page] KDoc 第 0 条"`indexOfLast` 可能返回 -1、必须 `coerceAtLeast(0)`"是**两个
+     * 不同的坑**：那条防的是 -1，这条防的是**貌似合法的 0**。空页的 `startAnchor` 退化为
+     * `Anchor.START`（见 [Page]），于是**任何**已存锚点都满足 `startAnchor <= anchor`，
+     * `indexOfLast` 返回 0 而不是 -1，`coerceAtLeast(0)` 对它完全无效。此时从这一页读回的锚点是
+     * `Anchor(0, 0)`，一旦持久化，阅读位置就**静默退回全书开头**。
+     *
+     * 这不是边缘情形：Compose 首帧 measure 给出 0×0 视口，走的就是这条路径。按章分页时症状尤其
+     * 明确——正常视口下 `paginate(blocks, 5..9, …)` 的第 0 页从 `Anchor(5, 0)` 开始，
+     * 而病态视口下的单空页自称位于 `Anchor(0, 0)`。
      */
     fun paginate(
         blocks: List<Block>,

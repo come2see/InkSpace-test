@@ -193,18 +193,24 @@ class PaginatorTest {
 
     @Test
     fun `line boxes tile every block exactly across many viewports`() {
-        // 不变式护栏：Task 8 换上真断行器后最容易被静默破坏的三条性质。
-        // 混合 fixture：短块、含段内换行的块、图片块、含空行的块、长块、单字块。
+        // 不变式护栏：Task 8 换上真断行器后最容易被静默破坏的四条性质。
+        // 混合 fixture：短块、含段内换行的块、图片块、含空行的块、长块、**以 \n 结尾的块**、单字块。
+        // 以 \n 结尾的块是承重的 fixture：只有它能让断行器产出重复的末尾 end（零长度末行），
+        // 从而让"无零长度行"那条子断言活起来——没有它，那条断言永远走不到（MUT-07 打不红本用例）。
         val blocks: List<Block> = listOf(
             para(5),
             Paragraph("字".repeat(12) + "\n" + "字".repeat(3)),
             ImageBlock("plate.png"),
             Paragraph("字".repeat(7) + "\n" + "\n" + "字".repeat(21)),
             para(120),
+            Paragraph("字".repeat(4) + "\n"),
             Paragraph("字"),
         )
         for (w in listOf(15f, 33f, 100f, 250f)) {
-            for (h in listOf(11f, 27f, 40f, 150f)) {
+            // 高度 6f < 行高 10f 是承重的：只有视口装不下一个行高时，才会走到"强行把一行放进空
+            // 页面"那条路径，"无空页 / startAnchor 严格递增"这两条子断言也才可能被触发。
+            // 其余高度都 >= 11f，永远走不到（实测：只有加了 6f，MUT-17 才能打红本用例）。
+            for (h in listOf(6f, 11f, 27f, 40f, 150f)) {
                 for (s in listOf(0f, 12f)) {
                     val where = "viewport=${w}x$h spacing=$s"
                     val pages = paginator.paginate(
