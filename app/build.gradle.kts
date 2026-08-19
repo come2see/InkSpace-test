@@ -52,7 +52,7 @@ dependencies {
     implementation(libs.spatial.ui.design)
     implementation(libs.spatial.ui.sense)
     implementation(libs.spatial.ui.tracking)
-    implementation(libs.androidx.ui.tooling)
+    debugImplementation(libs.androidx.ui.tooling)
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
     testImplementation(libs.junit)
@@ -67,4 +67,10 @@ configurations.all {
     exclude(group = "androidx.compose.ui", module = "ui-text")
     exclude(group = "androidx.compose.foundation", module = "foundation")
     exclude(group = "androidx.compose.foundation", module = "foundation-android")
+    // 全局硬约束：UI 只用 SpatialUI（com.pico.spatial.ui.*）+ PicoTheme。
+    // 这条 exclude 是构建期护栏——没有它，MaterialTheme 会正常补全、编译、打包。
+    // 该 material 由 androidx.compose.ui:ui-tooling 传递引入，且是对 androidx
+    // Compose 1.0.0 编译的，运行时会链到 PICO 的分叉版（NoSuchMethodError 风险）。
+    // 同时挡掉 material-icons-core / material-ripple，已确认当前无人使用。
+    exclude(group = "androidx.compose.material")
 }
