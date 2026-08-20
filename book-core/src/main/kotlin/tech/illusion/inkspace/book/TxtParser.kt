@@ -155,6 +155,19 @@ class TxtParser(
      * 这在混排文本上会选错：整篇每行一段、但中间偶然夹了一个空行的 TXT，会被切成
      * 两个巨型段落而不是逐行段落。真实 TXT 里两种风格通常不混用，故先接受这个取舍；
      * 若要改进，应改成比较两种模式的段数/段长分布，而不是看有没有空行。
+     *
+     * ### ⚠️ "U+0000 不算空白字符"只在**这里用的这个 `trim()`** 下成立
+     *
+     * 好几处注释（[BookParser.sniff]、[looksLikeText]、`:app` 的 `AppNavigator.open`）都靠
+     * "NUL 活过 `trim`/`filter`、所以 [parse] 在二进制输入上抛不出来"这条链子论证 `sniff` 的
+     * 必要性。那条链子成立的**前提是本函数用的是 Kotlin 的 `String.trim()`**——它按
+     * `Char.isWhitespace` 判定，而 `Character.isWhitespace('\u0000')` 是 `false`，于是 NUL
+     * 留在段落里、段落非空、`filter { it.isNotEmpty() }` 放行。
+     *
+     * **Java 的 `String.trim()` 结论正好相反**：它剥掉所有 `<= U+0020` 的字符，NUL 在内。
+     * 若哪天把这两行改成 Java 语义的 trim（或改用 `String.strip()`——那个按 Unicode 空白判定，
+     * NUL 又不算了，与 Kotlin 一致），一段纯 NUL 会被 trim 成空串、被 filter 掉，于是纯 NUL
+     * 文件的 `blocks` 变空——上面那条链子的措辞就要跟着改。**别把那句话当成普适的 Java 事实。**
      */
     private fun splitParagraphs(text: String): List<String> {
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
@@ -224,8 +237,10 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
  * ⚠️ **早先这里给出的理由已过期，别再照它推理。** 原文是"M1 的实际调用路径按扩展名筛 `.txt`
  * 后直接 `parse`，**根本不经过 sniff**；真正依赖 sniff 的是 M2 的导入通道"。前半句现在**不成立**：
  * `AppNavigator.open` 已在 `parse` 之前调 `sniff`（M1 里 NUL 密集的二进制改名成 `.txt` 会被当成
- * 一本乱码书正常打开，实测 608 块 / 4 个"第 N 节"——`String(bytes, UTF_8)` 把不可解码字节换成
- * U+FFFD，而 **U+0000 在 Java 里不算空白字符**，活过了 `trim` 与 `filter`，于是 `parse` 抛不出来）。
+ * 一本乱码书正常打开——上游那**一个**样本实测 608 块 / 4 个"第 N 节"，那两个数是**那个样本**的
+ * 性质、不是判据，别处不复算；机理是 `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD，而
+ * **U+0000 在 Kotlin 的 `trim()` 口径下不算空白字符**（这句话只在这个口径下成立，见
+ * `TxtParser.splitParagraphs` 的 KDoc），活过了 `trim` 与 `filter`，于是 `parse` 抛不出来）。
  *
  * **但结论不变：仍然不加"不可解码字节比例"之类的新判据。** 理由换成了正面的那一条——
  * 加强判据的收益是挡住 PDF/JPEG 改名这种边角输入，代价是拿"GBK/Big5 短片段被判成不可解码"

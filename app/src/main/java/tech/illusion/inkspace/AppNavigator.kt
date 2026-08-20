@@ -15,6 +15,7 @@ import tech.illusion.inkspace.book.UnsupportedBookFormatException
 import tech.illusion.inkspace.data.ProgressRepository
 import tech.illusion.inkspace.ui.reader.ReaderViewModel
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /** 当前打开的一本书：内容哈希、块流、状态机。三者同生同死，所以打包成一个对象。 */
@@ -102,7 +103,13 @@ data class AppState(
  *
  * "格式不支持"是**另一类**，而且**只能由 `sniff` 给出**：`parse` 在非文本输入上不保证抛异常
  * （详见 [open] 的 KDoc）。所以 [open] 在 `parse` 之前调一次 `sniff`，`false` 转成
- * `UnsupportedBookFormatException`，走同一个错误态。
+ * [UnsupportedBookFormatException]，走同一个错误态。
+ *
+ * **但 `sniff` 的 `false` 有三个互不相关的成因**（不是普通文件、零字节、内容不像文本），一个
+ * `Boolean` 分不出它们。所以拒收之后还要过一次 [whyItCannotBeOpened]，分出
+ * [BookFileMissingException] / [EmptyBookFileException] / [UnsupportedBookFormatException]
+ * 三类——否则"这本书刚被删掉"会被报成"它看起来不是纯文本文件"，那正是 spec 第 5 章要禁止的。
+ * 完整论证（含"为什么分类在 `sniff` 之后"）见 [open] 与 [whyItCannotBeOpened]。
  *
  * @param parseDispatcher 解析跑在这里。`TxtParser.parse` 会一次性读全文并切段，
  *   32MiB 的上限意味着它可能占用秒级 CPU，绝不能在 Main 上跑。
@@ -141,8 +148,9 @@ class AppNavigator(
      * **`sniff` 必须在 `parse` 之前，否则"这不是文本文件"根本没人报。** `DevShelfScreen` 按
      * **扩展名**筛 `.txt`、从不调 `sniff`，而本方法只在 `parse` **抛异常**时才设
      * [AppState.error]——`TxtParser.parse` 在这里**抛不出来**：探测器返回 null → 回落 UTF-8 →
-     * `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD → 而 **U+0000 在 Java 里不算空白字符**，
-     * 活过了 `trim` 与 `filter`。上游实测：一个 NUL 密集的二进制改名成 `.txt` 会被**当成一本
+     * `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD → 而 **U+0000 在 Kotlin 的 `trim()` 口径下
+     * 不算空白字符**（这句话只在这个口径下成立——Java 的 `String.trim()` 会剥掉 NUL，结论相反；
+     * 见 `TxtParser.splitParagraphs` 的 KDoc），活过了 `trim` 与 `filter`。上游实测：一个 NUL 密集的二进制改名成 `.txt` 会被**当成一本
      * 乱码书正常打开**（那个样本 608 块、4 个"第 N 节"，NUL 比例 0.626）。`sniff` 本身一直是
      * 对的（0.626 >= 0.3 ⇒ 判二进制），只是 M1 的这条路径没用它。本轮的哨兵夹具是构造的
      * （4096 字节里 5/8 为 NUL ⇒ 0.625），块数/节数没有复算——那两个数是上游样本的性质，
@@ -150,6 +158,27 @@ class AppNavigator(
      * [UnsupportedBookFormatException] 就是"格式不支持"那一类。
      * 哨兵：[tech.illusion.inkspace.AppNavigatorTest] 的
      * `aBinaryFileRenamedToTxtIsRejectedAsNotAText`。
+     *
+     * **但那个 `false` 不能直接翻译成"格式不支持"** ——它有**三个互不相关的成因**：不是普通文件、
+     * 零字节、内容不像文本（`TxtParser.sniff` 的第一行就是前两个）。一个 `Boolean` 携带不了
+     * "为什么"，而 [tech.illusion.inkspace.book.BookParser.sniff] 的返回类型必须留成 `Boolean`
+     * （M2 的导入通道要遍历候选解析器，那里 `false` 不是错误，见它的 KDoc）。所以拒收之后由
+     * [whyItCannotBeOpened] **补一次分类**，否则用户点了一本刚被 `rm` 掉的书，看到的会是
+     * "它看起来不是纯文本文件（内容不像文字）"——而 spec 第 5 章要的恰恰是分类。这条路径在
+     * Task 12 的验收流程里**真实可达**：`DevShelfScreen` 列一次目录、用户再点，中间发生
+     * `adb push` / `rm` 是常事；一个空的 `.txt` 更是随手就能造出来。
+     *
+     * 分类**故意放在 `sniff` 之后而不是之前**（"先自查 `isFile`/`length`，再问 `sniff`"是本轮
+     * 先写后撤的写法）。两个理由：
+     *
+     * 1. 放在之前就成了**复制 `sniff` 的前置条件**——`sniff` 哪天改了第一行，这道前置闸就静默
+     *    过期，那正是本条要修的形状。放在之后，`sniff` 仍是**唯一**决定"收不收"的闸，本方法
+     *    只决定"这次拒收该怎么跟用户说"。
+     * 2. 放在之前会让 `open` 在**成功路径上也去碰文件系统**，而 `AppNavigatorTest` 的时序用例
+     *    刻意让 [File] 只当"名字 + 身份"用、完全不碰磁盘（见那个类的 KDoc）。实测：先写成前置
+     *    闸时，那 6 条时序用例全部变红。
+     *
+     * @see whyItCannotBeOpened 关于残余耦合的说明在那里。
      *
      * **已知代价（不修）**：`sniff` 挡不住 ASCII 密集的容器格式——真 JPEG 的头部 NUL 比例实测
      * 只有 0.0249，PDF 是 0.000，改名成 `.txt` 仍会被当书打开。那是 `TxtParser.looksLikeText`
@@ -170,10 +199,10 @@ class AppNavigator(
 
         // ② 解析隔离。runCatching 里全是非 suspend 调用，所以它不会吞掉 CancellationException。
         //    三件事的顺序见本方法 KDoc，别重排：
-        //    sniff（判格式，只读 4096 字节）→ parse（含 32MiB 守卫）→ bookIdOf（全量 SHA-256）。
+        //    sniff（判能不能开，只读 4096 字节）→ parse（含 32MiB 守卫）→ bookIdOf（全量 SHA-256）。
         val loaded = withContext(parseDispatcher) {
             runCatching {
-                if (!parser.sniff(file)) throw UnsupportedBookFormatException(file.name)
+                if (!parser.sniff(file)) throw whyItCannotBeOpened(file)
                 val book = parser.parse(file)
                 bookIdOf(file) to book
             }
@@ -201,6 +230,32 @@ class AppNavigator(
     }
 
     /**
+     * `sniff` 已经说了"不收"，本函数只回答"**为什么**不收"——把那个 `Boolean` 补回成 spec 第 5 章
+     * 要求的分类。理由与"为什么放在 `sniff` 之后"见 [open] 的 KDoc。
+     *
+     * ### 每个分支都是关于这个文件的**独立为真**的事实，不是对 `sniff` 判据的镜像
+     *
+     * 这是本函数与"前置闸"写法的关键差别。`!file.isFile` 与 `length() == 0L` 在这里被**重新求值**，
+     * 成立才用；所以即使 `sniff` 的判据将来改了，本函数也**说不出假话**——最坏的退化是某个新的
+     * "非内容"拒收原因落到 `else` 分支上，被说成"内容不像文字"，也就是**不够具体**，而不是**说错**。
+     *
+     * ### 残余耦合（明知，本轮不修）
+     *
+     * `else` 分支等价于断言"`sniff` 剩下的那个 `false` 只可能是内容不像文本"。这**建立在约定上，
+     * 编译期或构造上排除不了**：要排除只能把 `sniff` 改成三态返回，那要动 `book-core` 的公开契约，
+     * 收益不抵成本。退而由哨兵
+     * `the sniff gate cannot tell these three apart - hence open classifies first` 把这个重复钉成
+     * 可执行文档——它断言这三种输入 `sniff` 全都返回 `false`，也就是"它自己分不出来，所以这里必须分"。
+     * **谁将来给 `sniff` 加第四个"非内容"的拒收原因（不可读、权限不足……），请同时在那条用例里补
+     * 一行、在本函数里补一个分支。**
+     */
+    private fun whyItCannotBeOpened(file: File): IOException = when {
+        !file.isFile -> BookFileMissingException(file.name)
+        file.length() == 0L -> EmptyBookFileException(file.name)
+        else -> UnsupportedBookFormatException(file.name)
+    }
+
+    /**
      * flush 一次，吞掉数据库故障。
      *
      * `ProgressRepository.flush` 按契约第 4 条**故意不吞异常**；但在导航路径上把它抛出去，
@@ -222,11 +277,54 @@ class AppNavigator(
 }
 
 /**
+ * 要打开的文件已经不在了（或根本不是一个普通文件）。
+ *
+ * 与 [UnsupportedBookFormatException]、`BookTooLargeException` 并列，是 spec 第 5 章那组
+ * "解析失败必须分类"里的一类；同样继承 [IOException]、同样自带面向用户的中文 [message]。
+ *
+ * **为什么定义在 `:app` 而不是 `book-core`**：这不是解析器对格式的裁定，而是导航层对"我这次
+ * 要打开的那个 `File` 还在不在"的裁定。`BookParser` 的契约里没有、也不该有这一类——它拿到的
+ * 就是一个 `File`，"这个 `File` 从哪来、还在不在"是调用方的问题。
+ *
+ * [message] 里刻意不带文件名，理由与 [UnsupportedBookFormatException] 相同：
+ * [openFailureMessage] 已经拼了"无法打开《书名》："的前缀。
+ */
+class BookFileMissingException(
+    /** 出问题的文件名（不含路径）。不进 [message]，理由见类 KDoc。 */
+    val fileName: String,
+) : IOException("打不开这个文件——它可能已被移走或删除，也可能根本不是一个普通文件。请回到书架刷新一次再试。")
+
+/**
+ * 要打开的文件是 0 字节。
+ *
+ * 与 [BookFileMissingException] 同族（定义在 `:app` 的理由见那里）。单独成一类是因为它与
+ * "内容不像文本"是**两件不同的事**：0 字节的 `.txt` 是一个**没有内容**的文本文件，
+ * 不是"内容不像文字"。
+ *
+ * 这一类还挡住一个只在 app 侧存在的坑：`TxtParser.parse` 对空文件**不抛**（`readBytes()`
+ * 得到空数组 → 空文本 → `blocks` 为空列表），所以若把空文件放过这道闸，它会变成一本 0 块的
+ * 书一路开进阅读页（`ReaderViewModel` 有退化分支兜着、不崩，但用户看到一页空白且没有任何解释）。
+ */
+class EmptyBookFileException(
+    /** 出问题的文件名（不含路径）。不进 [message]，理由见 [BookFileMissingException]。 */
+    val fileName: String,
+) : IOException("这个文件是空的（0 字节），没有内容可读。")
+
+/**
  * 打开失败时给用户的一句话。
  *
  * 统一带上"无法打开《书名》"的前缀，即使 `cause.message` 自己也提到了文件名
  * （`BookTooLargeException` 就是这样，于是书名会出现两次）。宁可重复：换成"有 message 就
- * 原样显示"的话，`FileNotFoundException` 这类只带路径的消息就完全看不出是哪本书。
+ * 原样显示"的话，[UnsupportedBookFormatException]、[BookFileMissingException]、
+ * [EmptyBookFileException] 这三类**刻意不带文件名**的消息就完全看不出是哪本书——
+ * 而书架上一次能看到好几本，"这个文件是空的"单独一句话没有指向。
+ *
+ * ⚠️ **早先这里举的例子是 `FileNotFoundException`（"这类只带路径的消息看不出是哪本书"）。
+ * 那个例子现在已经不成立，别再照它推理**：[AppNavigator.open] 的第 ② 步先查 `isFile`，
+ * 文件不存在时抛的是 [BookFileMissingException]，`parse` 里那次 `readBytes()` 根本走不到。
+ * `FileNotFoundException` 如今只能从 `isFile` 通过之后、`readBytes()` / `contentHash()` 的
+ * `inputStream()` 执行之前那个 TOCTOU 窗口里漏出来（或者权限问题），也就是**理论可达、
+ * 实践上罕见**。上面换成了三个**当前真实可达**的例子。
  */
 internal fun openFailureMessage(file: File, cause: Throwable): String =
     "无法打开《${file.nameWithoutExtension}》：" + (cause.message ?: cause::class.java.simpleName)

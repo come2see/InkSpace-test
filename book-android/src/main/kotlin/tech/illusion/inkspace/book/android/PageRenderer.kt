@@ -119,8 +119,15 @@ import kotlin.math.abs
  *
  * ### 为什么是 [ComposeLineBreaker] 的扩展函数而不是顶层函数
  *
- * 上面那道 `require` 需要 [ComposeLineBreaker.lineHeightPx]（**实测**行高，算术值不够，差 0.6px 也会
- * 让预留与实绘对不上）。做成扩展函数而不是搬进类体，是为了不让 [ComposeLineBreaker] 的类体
+ * 上面那道 `require` 需要 [ComposeLineBreaker.lineHeightPx]，也就是**实测**行高而不是算术值：
+ * 行高向上取整到整像素，两者会差零点几像素，让预留与实绘对不上。
+ *
+ * ⚠️ 这里早先写的是"差 0.6px 也会让预留与实绘对不上"。**那个 0.6 是 `48×1.8` 这一档排版参数
+ * 的差值，不是普适下界**——`SPACING_TOLERANCE_PX` 的 KDoc 已经明确否认过把它当普适事实
+ * （差值在 `[0, 1)` 上大致均匀，约半数参数低于 0.5px 的容差、会被这道 `require` **放行**）。
+ * 所以本节的理由只到"实测 ≠ 算术"，别再从那个 0.6 往下推。
+ *
+ * 做成扩展函数而不是搬进类体，是为了不让 [ComposeLineBreaker] 的类体
  * 与公开表面积再长大一圈（它已经承载了样式/行高/缓存三件事）；调用点与成员方法完全一致：
  * `breaker.renderPage(page, blocks, typography)`。
  *
