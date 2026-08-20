@@ -23,11 +23,21 @@ class FakeProgressDao : ProgressDao {
     /** 置为非 null 后，**下一次** [upsert] 会在写入之前挂起，直到它被 complete。只生效一次。 */
     var gate: CompletableDeferred<Unit>? = null
 
+    /**
+     * 置为非 null 后，**下一次** [upsert] 会在写入之前抛出它（模拟数据库临时故障）。只生效一次。
+     * 抛在写入之前，所以失败的那次不会留下 [writes] 记录。
+     */
+    var failNextUpsert: Throwable? = null
+
     override suspend fun upsert(progress: ProgressEntity) {
         val g = gate
         if (g != null) {
             gate = null // 只挂一次，避免之后的 flush 也被卡住
             g.await()
+        }
+        failNextUpsert?.let { boom ->
+            failNextUpsert = null // 只失败一次，下一次 flush 应当成功
+            throw boom
         }
         writes += progress
     }
