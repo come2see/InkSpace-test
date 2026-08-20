@@ -35,14 +35,23 @@ import java.util.concurrent.ConcurrentHashMap
  * 2. `lineHeightStyle.trim = Trim.None` —— **承重**。删掉它（退回默认的 `Trim.Both`）实测把
  *    **首行**行距变成 69.0px 而其余行仍是 87.0px，`lineHeightIsConstantAcrossFontFallback` 立刻变红。
  * 3. `platformStyle = PlatformTextStyle(includeFontPadding = false)` —— **实测冗余，无哨兵**。
- *    删掉它 15 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
+ *    删掉它 16 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
  *    保留它只为在将来有人改动 `trim` 时不必同时想起这一条，**不要把它当成行高常量性的防线**。
- * 4. `lineBreak = LineBreak.Simple` —— **实测冗余，无哨兵**。改成 `LineBreak.Paragraph`
- *    （balanced/strict）或整条删掉都是 15 条全绿。原因是块之间已经用 `"\n\n"` 硬断行隔开，
- *    而 Android 的断行策略只在两个 `\n` 之间生效，所以"单独量一块"与"在整页里量同一块"本来就
- *    等价，不依赖贪心策略。（策略本身**确实**会改变断点：同一段拉丁文在 460px 宽下 `Simple` 给
- *    `[20, 40, 58, …]`、`Paragraph` 给 `[16, 31, 50, …]`，只是分页与渲染共用同一份样式，一起变，
- *    因此测不出差异。）保留它是为了把断点策略钉死，免得分叉版将来改了默认值。
+ * 4. `lineBreak = LineBreak.Simple` —— **两半的结论不同，别当成一条**：
+ *
+ *    - **改成别的策略是承重的。** 换成 `LineBreak.Paragraph`（balanced/strict）会唯一打红
+ *      `renderedLinesMatchTheLineBoxSlices`——该用例的 fixture 含拉丁文与数字，balanced 断行在那里
+ *      给出与贪心不同的断点（实测：同一段拉丁文在 460px 宽下 `Simple` 给 `[20, 40, 58, …]`、
+ *      `Paragraph` 给 `[16, 31, 50, …]`）。**这一条在前三轮曾被我记成"实测冗余"，那是当时的 fixture
+ *      全是纯中文、走不到差异；fixture 补上段内 `\n` 与拉丁文之后它就变红了。**
+ *    - **整条删掉仍然全绿**（16 条），因为分叉版把 `LineBreak` 的默认值解析成的恰好就是 `Simple`。
+ *      所以"显式写出来"这个动作本身仍无哨兵；写出来是为了把策略钉死，免得分叉版将来改默认值——
+ *      那会是一次静默的全书重排。
+ *
+ *    附带说明"为什么分块测量不依赖贪心"：块之间已经用 `"\n\n"` 硬断行隔开，而 Android 的断行策略
+ *    只在两个 `\n` 之间生效，所以"单独量一块"与"在整页里量同一块"本来就等价。这解释了为什么
+ *    `renderedHeightEqualsPaginatorReservedHeight` 这类**按页测量**的用例抓不到策略变化，
+ *    而**逐行文本对照**的那条抓得到。
  *
  * ### 行高是常量，但**不等于** `fontSizePx * lineSpacingMultiplier`
  *
@@ -140,7 +149,7 @@ class ComposeLineBreaker(
      * - **不对返回值做 clamp。** 契约第 4 条（元素落在 `0..text.length`）由 androidTest 断言，而不是
      *   在这里静默修正——clamp 会把"平台给了越界值"这种真问题压成"内容被静默丢一段"。渲染层
      *   [renderPage] 自己做了安全 `substring`，所以越界不会导致崩溃。
-     * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 15 条用例全绿：真实 Compose 的
+     * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 16 条用例全绿：真实 Compose 的
      *   末行 end 恒等于 `text.length`（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已在 8 个
      *   fixture × 4 个宽度上验证）。留着只为兜住"将来某个 overflow/maxLines 组合导致截断"。
      */
@@ -199,7 +208,7 @@ class ComposeLineBreaker(
      * 比走 helper 还少打字：
      *
      * ```
-     * // ⚠️ 反例：不会报错，但每页页底静默溢出（实测 900×600 下 7/7 页各溢出 148px）
+     * // ⚠️ 反例：不会报错，但每页页底静默溢出（实测 900×600 下 7/7 页，量级 130~180px）
      * val typography = Typography(24f, 1.8f, 0f, "system")
      * ```
      *

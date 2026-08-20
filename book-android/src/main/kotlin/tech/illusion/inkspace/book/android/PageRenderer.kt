@@ -129,7 +129,9 @@ fun ComposeLineBreaker.renderPage(
     typography: Typography,
 ): AnnotatedString {
     // 硬失败，不是警告。违约的后果是页底静默溢出（实测直接构造 Typography(24f, 1.8f, 0f, "system")
-    // 时 7/7 页每页溢出 148px，且不报任何错），所以必须在开发期就崩。
+    // 时每页都溢出，实测量级 130~180px，且不报任何错），所以必须在开发期就崩。
+    // 具体像素数随视口/字号/块长而变——我量到每页 148px、复审在它自己的配置上量到 176px 与 132px，
+    // 方向一致、数值不同，所以这里写范围而不是某一个数。
     val expected = lineHeightPx(typography)
     val actual = typography.paragraphSpacingPx
     require(abs(actual - expected) < SPACING_TOLERANCE_PX) {
@@ -167,10 +169,28 @@ fun ComposeLineBreaker.renderPage(
 }
 
 /**
- * `require` 的容差。段间距是"一个行高"这件事在像素上是精确的，但 `lineHeightPx` 是浮点实测值
- * （87.0 / 44.0 / 50.0 这类整数，但按 `Float` 存），容差取 0.5px 既能吸收浮点噪声，又足以拦住
- * 任何真实的错配——最小的真实错配是"算术值 vs 实测值"，实测差 0.6px（86.4 vs 87.0），大于容差。
- * 由 `renderPageRejectsSpacingThatIsNotOneLineHeight` 里 `lineHeight - 0.6f` 那一档钉住。
+ * `require` 的容差。
+ *
+ * **这道 `require` 的目的是拦住整体性误用——"调用方压根没走
+ * [ComposeLineBreaker.withBlankLineParagraphSpacing]"**。那种失败的主要形态是 `paragraphSpacingPx`
+ * 停在 `0f`（仓库里所有现存字面量用的值），差的是**一整个行高**（实测 44~87px），容差 0.5px 以
+ * 巨大余量抓得住。它**不是**、也不打算是亚像素漂移的检测器。
+ *
+ * **不要把它读成"任何错配都会被拦下"。** 我最初在这里写过"最小的真实错配是算术值 vs 实测值，
+ * 实测差 0.6px，大于容差"——**那是把一个巧合当成了普适事实**。行高是**向上取整到整像素**的，
+ * 所以"算术值 vs 实测值"的差在 `[0, 1)` 上大致均匀分布，**约半数排版参数低于 0.5**，会被放行：
+ *
+ * ```
+ * 48 × 1.8  → 算术 86.4  / 实测 87.0 / 差 0.60 → 拦下（这就是那个巧合）
+ * 48 × 1.81 → 算术 86.88 / 实测 87.0 / 差 0.12 → **放行**
+ * 40 × 1.52 → 差 0.20                          → **放行**
+ * ```
+ *
+ * 放行的后果是每个块边界差零点几像素，视觉上可忽略，因此**接受**。反过来把容差收紧到 0.05 会引入
+ * 浮点噪声导致的误拒（`lineHeightPx` 是 `Float`），代价大于收益。
+ *
+ * 容差两侧的行为由 `renderPageRejectsSpacingThatIsNotOneLineHeight` 钉住：`lineHeight - 0.6f`
+ * （即 `24×1.8` 那一档的算术值）拦下，`lineHeight + 0.4f` 放行。
  */
 private const val SPACING_TOLERANCE_PX = 0.5f
 
@@ -182,7 +202,7 @@ private const val SPACING_TOLERANCE_PX = 0.5f
  * 断行器的返回值。越界只会在这里 `substring` 时才崩，所以兜在这里——渲染宁可少画几个字，
  * 也不该让阅读页闪退。
  *
- * **这层 clamp 没有哨兵**：删掉它 androidTest 15 条全绿，因为真实断行器 + `Paginator` 产出的
+ * **这层 clamp 没有哨兵**：删掉它 androidTest 16 条全绿，因为真实断行器 + `Paginator` 产出的
  * `LineBox` 从不越界（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已经证明了这一点）。
  * 它防的是"将来某个 LineBox 来源不再守契约"，不是当前存在的 bug。
  */
