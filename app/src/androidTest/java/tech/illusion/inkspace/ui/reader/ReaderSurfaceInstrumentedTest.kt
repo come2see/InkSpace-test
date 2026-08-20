@@ -60,16 +60,34 @@ class ReaderSurfaceInstrumentedTest {
     val rule = createComposeRule()
 
     /**
-     * 夹具刻意用**长短交替的多个块**，好让页面里出现 2 个以上"块段"。
+     * 夹具：**长块与短块交替**，长块保证会折行。
      *
-     * 这一点是承重的：`renderPage` 把每个块边界画成一个空行，所以渲染行数是
-     * `page.lines.size + (块段数 - 1)`。若页面只装得下一个块段，那个 `- 1` 项恒为 0，
-     * 公式退化成 `lines.size`，**这条断言就白测了**。因此
-     * [renderedLineCountEqualsPaginatedLinesPlusBlankSeparators] 里有一句 fixture 守卫，
-     * 段数不足 2 直接失败，而不是静默通过。
+     * ### 第一版夹具是盲的（据实记录）
+     *
+     * 第一版是 `if (i % 3 == 0) "甲乙丙丁".repeat(9) else "戊己庚".repeat(4)`，即 36 字与 12 字。
+     * 我当时按"约 1048px 宽、36 字占 2 行"估算，**那个算术是错的**：设备实测正文可用宽是
+     * **2308px**，36px 字号下一行放得下 64 字，于是**每一块都恰好 1 行**，
+     * `lines == segments == 11`。后果有两个，都是复审查出来的：
+     *
+     * - `(segments - 1)` 与 `(lines.size - 1)` **数值上恰好重合**，于是
+     *   [renderedLineCountEqualsPaginatedLinesPlusBlankSeparators] **从来没有区分过**
+     *   "块内的行"与"块间的分隔行"——两个错误的公式会给出同一个数。
+     * - ±200px 改变不了任何一块的换行数，所以 [renderedHeightDoesNotExceedTheViewport]
+     *   在那个夹具上看不见宽度偏差。我据此写下的"**(D) 不是宽度检测器**"结论**下得太狠**：
+     *   那是夹具的性质，不是断言的性质。
+     *
+     * ### 这一版怎么保证不盲
+     *
+     * 长块 240 字 × 36px = 8640px 的推进宽度，**任何**现实可用宽（≤ 8640px）下都必然折行，
+     * 因此 `lines.size` 必然大于 `segments`——两个公式项数值不同，(C) 才真的在区分它们。
+     * 短块 30 字保证同一页里还混有单行块，段数不会退化到 1。
+     *
+     * 这两条性质不靠估算，[renderedLineCountEqualsPaginatedLinesPlusBlankSeparators] 里有
+     * **两句 fixture 守卫**把它们钉住（`segments >= 2` 与 `lines.size > segments`），
+     * 设备几何变了就会响，而不是静默退化成恒真断言。
      */
     private val blocks: List<Block> = List(14) { i ->
-        Paragraph(if (i % 3 == 0) "甲乙丙丁".repeat(9) else "戊己庚".repeat(4))
+        Paragraph(if (i % 2 == 0) "甲乙丙丁戊己庚辛".repeat(30) else "壬癸子丑寅".repeat(6))
     }
 
     /** `paragraphSpacingPx` 传 0 是占位，会被 `withBlankLineParagraphSpacing` 覆盖。 */
@@ -159,6 +177,18 @@ class ReaderSurfaceInstrumentedTest {
         return probe.layout!!
     }
 
+    /**
+     * 取"当场分页并交回显示"的那一页，带一句可读的失败消息。
+     *
+     * 直接写 `probe.shown!!` 时，页面从未产出的失败会表现为一个**裸 NPE**——变异 A1
+     * （只有 `page != null` 才报视口）打红 (C) 就是这么红的，看堆栈才知道发生了什么。
+     * 断言消息让"根本没分出页"与"页数对不上"一眼可分。
+     */
+    private fun shownPage(probe: Probe): Page {
+        assertNotNull("分页必须已经产出并交回一页，否则下面的断言全是空转", probe.shown)
+        return probe.shown!!
+    }
+
     // ── (A) 不死锁：page 还是 null 时视口就已经报出来了 ──────────────────────────
 
     @Test
@@ -223,12 +253,20 @@ class ReaderSurfaceInstrumentedTest {
         val probe = Probe()
         composeSurface(probe, { 2.625f })
 
-        val page = probe.shown!!
+        val page = shownPage(probe)
         val segments = segmentCount(page)
-        // fixture 守卫：段数为 1 时下面的 `segments - 1` 恒为 0，公式退化、这条断言白测。
+        // fixture 守卫 1：段数为 1 时下面的 `segments - 1` 恒为 0，公式退化、这条断言白测。
         assertTrue(
             "fixture 选得不对：页面只有 $segments 个块段，测不到块间空行那一项",
             segments >= 2,
+        )
+        // fixture 守卫 2：**这一句是第一版缺的那道**。lines.size == segments 时
+        // `lines.size + (segments - 1)` 与 `2 * segments - 1`、`2 * lines.size - 1` 等价，
+        // 断言分不出"块内的行"和"块间的分隔行"——第一版夹具正是 11 == 11，白测了。
+        assertTrue(
+            "fixture 选得不对：行数 ${page.lines.size} 必须严格大于块段数 $segments，" +
+                "否则公式的两项数值重合、区分不出块内行与分隔行",
+            page.lines.size > segments,
         )
 
         val layout = awaitTextLayout(probe)

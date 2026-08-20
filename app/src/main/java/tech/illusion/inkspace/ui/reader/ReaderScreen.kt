@@ -61,6 +61,19 @@ import tech.illusion.inkspace.book.layout.Viewport
  * 由 instrumented 用例 `changingTypographyRepaginatesThroughTheScreen` 钉住
  * （把这一路改回"只挂在 onTextAreaChanged 上"即变红）。
  *
+ * ### ⚠️ 但仍有**一帧**分叉，这是设计使然，不是"没有分叉"
+ *
+ * 上一段说的"静默分叉"指的是**永久**分叉（改字号后一直用旧分页）。修好之后仍剩**一帧**：
+ * `LaunchedEffect` 跑在**组合之后**，所以改字号的那一帧里 `BasicText` 已经用新的 [aligned]
+ * 样式渲染，而 `state.page` 还是按**旧** typography 分出来的页。
+ *
+ * 后果与自愈：不崩（`renderPage` 的 `substring` 做了 clamp，见它的 KDoc），下一帧
+ * `onLayoutChanged` 完成重排后自我纠正。视觉上是一帧的行数偏差。
+ *
+ * 要彻底消除它，得把分页搬到**组合阶段**（在组合里同步算出当前 typography 对应的页面，
+ * 而不是经由效应回写 ViewModel）——那会把分页的耗时挪进组合、并且要求 `ReaderViewModel`
+ * 交出"当前页由谁计算"的所有权。**本轮不做**，先记下这一帧的存在。
+ *
  * ### 离开阅读器时的 flush
  *
  * 阅读器与书架是同一个 Activity 里的分支切换，返回书架**不触发** `ON_PAUSE`。于是"离开

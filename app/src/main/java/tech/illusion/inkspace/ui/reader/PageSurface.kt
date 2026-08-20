@@ -105,11 +105,22 @@ fun PageSurface(
     val padX = with(density) { PageHorizontalPadding.roundToPx() }
     val padY = with(density) { PageVerticalPadding.roundToPx() }
 
-    // 存的是**容器原始尺寸**，不是扣完内边距的结果。这一点是承重的：内边距的 px 值依赖
-    // density，若只在 `onSizeChanged` 里算一次并缓存扣完的宽，那么 density 变化而容器
-    // 像素尺寸不变时（`fillMaxSize` 下这完全可能）`onSizeChanged` **不会重新触发**，
-    // `padX` 已经是新值、缓存的宽还是旧值——两者互相矛盾，而交给 `Paginator` 的还是旧宽。
-    // 存原始尺寸 + 派生，就让 density 变化自动带出新的宽。
+    // 存的是**容器原始尺寸**，不是扣完内边距的结果。这一点是承重的，但**理由是帧序，不是
+    // "回调不触发"**——下面这段措辞是第二版，第一版的因果被复审证伪了，原文与更正一并留着。
+    //
+    // ❌ 第一版写的（**假的**）："density 变化而容器像素尺寸不变时 `onSizeChanged` 不会重新
+    //    触发，于是 `padX` 是新值、缓存的宽是旧值。" 复审把实现退回缓存派生宽的形态并给上报
+    //    序列加探针，实测 `REPORTLOG = [2308, 2300]`——**回调确实重新触发了**。原因是那个
+    //    lambda 捕获了 `padX`，density 变化使 modifier 节点更新、回调被重新调用。
+    //
+    // ✅ 真正被关掉的缺陷是**一帧偏斜**：`onSizeChanged` 跑在 **layout 阶段、子节点测量之后**。
+    //    所以"上报新面积"的那一帧，`BasicText` 已经按**上一次组合**的宽测量完了——分页器拿到
+    //    2300、`BasicText` 拿到 2308，两边差 8px。缓存形态下 (B) 稳定变红 2/2：
+    //    `density=2.7：expected:<2300> but was:<2308>`。
+    //
+    //    在**组合阶段**派生 `textWidthPx`（就是下面这两行）则让宽度与 `padX` 同属一次组合的
+    //    产物，测量时两者必然一致，偏斜消失。
+    //
     // 由 `paginationWidthEqualsTheWidthBasicTextReceives` 的多 density 循环钉住。
     var containerSize by remember { mutableStateOf<IntSize?>(null) }
     val measured = containerSize
