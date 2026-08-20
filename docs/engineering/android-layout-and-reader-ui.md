@@ -281,6 +281,9 @@ require(abs(actual - expected) < SPACING_TOLERANCE_PX)   // SPACING_TOLERANCE_PX
 
 ### 2.7 由 `"\n\n"` 派生的三条已知边界（M3 做划线/选区必读）
 
+> **选区几何本身已经实测，见 §9**（`getOffsetForPosition` / `getPathForRange`，21 条 instrumented）。
+> 本节三条是"注入分隔符带来的偏移账"，§9 是"两个 API 在这个偏移账上的实际行为"，**成对读**。
+
 1. **偏移映射不是简单相加。** 设本页块片段依次为 `s0, s1, …`（已按下面第 3 条去掉行尾 `\n`），
    则 `si` 的第一个字符在返回值中的偏移是 `Σ(j<i) (sj.length + 2)` ——`+2` 是那个 `"\n\n"` 连接符。
    反向映射注意两件事：连接符的两个字符在块里**都不存在**（渲染层加的），而被去掉的那个行尾 `\n`
@@ -910,3 +913,169 @@ H-2 把 `segmentText` 从 `private` 改成 `internal`（不影响调用点）。
 - **窗口默认尺寸 `1080x640`、正文字号 `20.dp`、定时 flush 周期 10s** 均为待校准项（§5）。
 - **真机（唤醒态）instrumented 验证仍待一次运行**；另记录 13 次会话中出现 **1 次 `AppNotIdleException` flake**
   ——(E) 是唯一依赖 Espresso idling 的断言。
+- **§9 的选区几何：路径画进 composable 那一步没测。** §9.5 验的是 `TextLayoutResult` **自己**坐标系内
+  的一致性（路径 bounds == `getLineTop`/`getLineBottom`/`getBoundingBox`）；把 `Path` 画到屏幕上时仍要按
+  `BasicText` 在父布局里的位置平移，**那一步本轮没有任何断言**。
+- **§9 只在 `emulator-5554` 上跑过，没有真机。** 且本轮**只跑了 `:book-android` 的 instrumented 套件**
+  （42 条全绿）；`:app`（11 条）与 `:data`（5 条）本轮**未跑**——它们与 §9 的改动不同模块、不受影响，
+  但这不等于「跑过了」。
+- **`getPathForRange` 的行尾延伸在 RTL 上没有单独测。** §9.3 记了 RTL 的 `getOffsetForPosition` 不单调，
+  但「延伸矩形在 RTL 行上延到哪一侧」没有断言（只记了每行轮廓数 1~5）。
+
+---
+
+## 9. 选区几何：`getOffsetForPosition` / `getPathForRange` 的实测契约（M3 划线的地基）
+
+spec §11 头号风险的**另一半**。M1 验的是"排版度量"那半（`getLineEnd` 5 处、`getLineTop` 8 处，
+`ComposeLineBreakerContractTest`）；这一节是"选区几何"那半——在本节写下之前，
+`getPathForRange` 与 `getOffsetForPosition` 在全仓库**一次都没出现过**。
+
+哨兵：`:book-android/src/androidTest` 的 `SelectionGeometryContractTest`，**21 条**，
+`emulator-5554`（`PICO_6.0(AVD)`）实跑全绿。排版参数：字号 48px / 行距 1.8 / **实测行高 87.0px** /
+正文宽 320px。
+
+### 9.1 ⚠️ 夹具必须穿过 `renderPage`，而且必须含跨块页
+
+**不要在裸字符串上验这两个 API**——那是 §2 那次失败的同一个错误：测的粒度不是生产的粒度。
+`renderPage` 注入的 `"\n\n"` 使渲染偏移**不等于**源文本偏移，而选区偏移是**渲染偏移**。
+
+`assertFixtureShape` 强制三件事：≥3 页、有**跨块页**、有**块中间开始的续排页**。
+变异对照 MUT-S4（夹具退化成一个裸长块）打红 **10 条**，消息是
+`夹具没有跨块页，注入的 \n\n 等于没测`。**这条自检是可执行的，不是注释。**
+
+### 9.2 ⚠️ 注入的 `"\n\n"` 不能用 `text.indexOf("\n\n")` 找
+
+**块文本自己就可能含 `"\n\n"`**（"用空行分段、段内硬换行"的 TXT 里，一个块内部完全可以有空行），
+而在渲染文本里**注入的分隔符与块内空行长得一模一样**。
+
+这不是洁癖，是实测的哨兵漏洞：本节用例的**第一版**按文本搜索找分隔符，MUT-S1
+（`append("\n\n")` → `append("\n")`）**21 条全绿**——搜索退回去命中了块内那处空行，
+注入分隔符等于没测。改成按 `renderPage` 的分段逻辑**结构性重算**（片段 `si` 首字偏移
+`Σ(j<i)(sj.length + 2)`）之后 MUT-S1 才变红。
+
+**这同时是 §9.7 那条给 M3 的结论的可执行证据：偏移 → `Anchor` 的反向映射必须走结构，不能走文本扫描。**
+
+### 9.3 `getOffsetForPosition`：点 → 偏移
+
+| 契约 | 实测 |
+| --- | --- |
+| **半字归属** | 以**字形中线**为界。离开中线 1px 就完全确定（48px 全角字上是 1/48 的分辨率）：中线左 1px → `off`，右 1px → `off + 1` |
+| **中线上的平局** | **既不是恒定取下也不是恒定取上。** 规律：该行的 `max` 偏移胜出，其中 `max = getLineEnd(line)`（layout 末行）/ `getLineEnd(line) - 1`（其余行）；于是 `off + 1 == max` 时取上，否则取下。实测 down=119 / up=22。**M3 永远不要在中线上取点** |
+| **软换行两侧** | **两侧返回不同的值，相差 1。** 第 N 行末尾右侧 → `getLineEnd(N) - 1`（该行最后一个**字符**）；第 N+1 行开头左侧 → `getLineStart(N+1)`（= `getLineEnd(N)`，行边界本身）。样本：`line=2 end=13 行N右侧=12 行N+1左侧=13 lineRight=288.0` |
+| **注入空行上** | 任何 x（实测 0/1/40/160/319）都返回 `sep + 1`（分隔符的**第二个** `\n`），**不被吸附到相邻块** |
+| **越界** | **钳制，不抛。** 纵向钳到首/末行、横向钳到该行两端，**两个维度各自独立**——"末行下方 x=10" 返回的是 `getLineStart(末行)`（实测 19），**不是** `text.length` |
+| **零长末行** | 所有 x → `text.length`。可达路径：块文本以 `"\n\n"` 结尾（`renderPage` 去掉一个还剩一个） |
+| **单调性** | LTR 纯中文上，1px 粒度沿行扫描**单调不减**，且返回值恒在该行 `[start, end]` 内 |
+| **RTL / bidi** | **不单调**（样本扫描 `[0,1,2,2,3,5,8,6,10]`，8 之后回落到 6）。值仍在界内。v1 只做中文，**不解决、只记录**；M2/M3 一旦引入 RTL，任何"按 x 单调"的选区算法都会错 |
+
+### 9.4 ★ `getPathForRange` 的**行尾延伸**（本节最重要的机制）
+
+**"每行一个矩形"是错的。** 区间覆盖到某一行的 `end` 时，那一行会**额外**产出一个从
+`getLineRight(line)` 延伸到**整个 layout 宽度**的矩形；而 `end` 落在行边界上时
+`getLineForOffset(end)` 已经是**下一行**，于是路径还会多覆盖一行。
+
+跨 `n+1` 行的区间产出 **`2n+1`** 个矩形。实测样本（page0、`range=[3,10)`、跨 line0..line2）：
+轮廓长 `[366, 334, 814, 462, 174]`，换算宽度（`w = L/2 - 87`）`[96, 80, 320, 144, 0]`——
+line0 正文 96 + line0 延伸 80（`lineRight` 240 → 宽 320）+ line1 正文 0（`\n` 无推进宽度）
++ line1 延伸 320 + line2 正文 144。
+
+三处后果：
+
+1. **单字区间在行末字上跨两行、占满宽**：`getPathForRange(12, 13)` 的 bounds
+   `(0.0, 174.0, 320.0, 348.0)`，而 `getBoundingBox(12)` 是 `(240, 174, 288, 261)`。
+   左边界被下一行的零宽矩形拉到 0。**这就是往返性质在行尾崩掉的直接原因**（§9.6）。
+2. **区间跨过注入的 `"\n\n"` 时，那个空行被整宽刷掉**：实测空行带
+   `(0.0, 87.5, 320.0, 173.5)`，layout 宽 320。⇒ **§9.7 的头号结论。**
+3. 用 `getPathForRange` 量"某行的高亮宽度"时，若区间末端贴着行边界，量到的是 layout 宽，不是文字宽。
+
+### 9.5 `getPathForRange` 的其余契约
+
+| 契约 | 实测 |
+| --- | --- |
+| **坐标空间** | **与 `getLineTop` / `getLineBottom` 同一空间，纵向不需要再叠加任何偏移。** 取严格落在一行内部的区间（`[lineStart, lineEnd - 1)`）时 bounds 的 top/bottom 与两者逐值相等（容差 0.6px）。横向：非行末字的单字区间 bounds 与 `getBoundingBox` 逐值相等（容差 0.6px）。⚠️ 这是**在 `TextLayoutResult` 自己的坐标系内**；路径画进 composable 时仍要按 `BasicText` 在父布局里的位置平移，**那一步本尖刺没测** |
+| **空区间**（`start == end`） | **空路径**（`isEmpty == true`，bounds 全零），**不是零宽矩形**。`MultiParagraph` 在 `start == end` 时直接 `return Path()`。所以不能靠 bounds 判断光标位置，要用 `getCursorRect` |
+| **反向 / 越界区间** | **抛 `IllegalArgumentException`，不钳制。** 四种情形全抛：反向 `5..2`、`end` 越界、`start` 负、两端都越界。界内边界值 `0..0` / `0..len` / `len..len` 都不抛 |
+
+**"钳制是谁的责任"这条项目约定的落点**（成对读 §2.8）：`getPathForRange` 站在**"不 clamp"**那一边
+（与 `breakLines`、`Paginator` 同侧），而 `getOffsetForPosition` 站在**"钳制"**那一边。
+所以**区间钳制必须由我们自己做**，和 `segmentText` 是同一个位置的责任。
+
+⚠️ 顺带记一条上游文案 bug：消息写 `[0..25)` 而检查是 `end <= 25`，所以 `end == length` 合法却被
+消息描述成越界。**这与官方 Compose 同源，不是分叉版引入的。**
+
+### 9.6 ★ 往返性质：哪些位置成立、哪些不成立
+
+整个选区引擎依赖 `getOffsetForPosition(getPathForRange(i, i+1) 的某点) == i`。**探点的选法决定成败。**
+
+**用 bounds 中心**（派发原文的问法）——按位置类型的实测成立率：
+
+| 位置类型 | 成立 |
+| --- | --- |
+| 行首 | **29 / 29** |
+| 行内（非行末字，且中线不是平局点） | **90 / 112** |
+| **行尾字** | **0 / 27** |
+| **注入分隔符的两个 `\n`** | **0 / 4** |
+
+两处失败各有独立根因，**不是同一件事**：
+
+- **行尾字（结构性）**：bounds 因行尾延伸跨了两行、占满宽，中心点落到**下一行**。
+  样本 `i=12 bounds=(0.0,174.0,320.0,348.0) -> 16`、`i=18 -> 22`。**换探点也救不回来**——
+  bounds 里根本不含那个字的位置信息。
+- **行内那 22 个（可规避）**：bounds 中心恰好落在字形中线上，撞上 §9.3 的平局。
+  样本 `i=4 char='。' bounds=(192.0,0.0,240.0,87.0) -> 5`。
+
+**用 bounds 左侧 25% 宽**（离开中线）——**148 / 148 全部成立**，覆盖行首、行内、块边界两侧；
+行末字（24 个）与分隔符按上面第一条**必须单独处理**，不在此列。
+
+哨兵是**两条**：`roundTripHoldsForEveryOffsetThatIsNotALineEndGlyph` 钉住可用形态，
+`roundTripBreaksAtLineEndGlyphsAndInsideTheInjectedSeparator` 钉住失效集合**仍然裂着**——
+哪天平台改了行为，后者会变红，那是好事。
+
+### 9.7 给 M3 的结论：地基可用，但要自己补三层
+
+**地基可用**：坐标空间与已验证的 `getLineTop` / `getLineEnd` / `getBoundingBox` 完全一致，
+往返性质在正确探点下 148/148 成立。**但 M3 必须自己补三层，一层都不能省：**
+
+1. **区间拆分层（最硬的一条）。** 高亮**会**把注入的空行整宽刷掉（§9.4 后果 2），
+   而那一行在源文本里**根本不存在**。所以选区不能一次性调 `getPathForRange`，
+   **必须按块拆成多段、逐段调、跳过注入分隔符**。
+2. **偏移 → `Anchor` 的反向映射层。** 页内偏移是**页内局部的**、且**包含注入分隔符**。映射必须：
+   扣掉每个块界的**两个**分隔符字符（它们在块里都不存在）；同时记住被 `renderPage` 去掉的那个
+   行尾 `\n` 在块里**真实存在**、占一个锚点字符位却不在渲染文本里（§2.7 第 1、3 条）。
+   **且必须走页/块结构，不能扫描渲染文本找 `"\n\n"`**（§9.2 实测：块内空行与注入分隔符不可区分）。
+   本尖刺**不做**这一层，它是 M3 的实际工作。
+3. **钳制层。** `getPathForRange` 越界即抛（§9.5），责任在调用方。
+4. **取点规则（不是一层，但同样承重）**：永远不在字形中线上取点；行末字与分隔符位置不能用
+   bounds 反推偏移。
+
+### 9.8 分叉版与官方 Compose 是否一致：证据强度说明
+
+**没有做与官方 Compose 二进制的直接 A/B**——本仓库 `configurations.all` 排除了官方
+`androidx.compose.ui:ui-text`，而分叉版与它**同包名**，装不进同一个 APK。
+
+实际做的两件事：
+
+1. **源码层核对**（`ui-text-android-1.0.5-sources.jar`）：分叉版 `AndroidParagraph.getPathForRange`
+   的全部实现就是 `layout.getSelectionPath(start, end, path)`；`getOffsetForPosition` 就是
+   `layout.getLineForVertical(position.y.toInt())` + `layout.getOffsetForHorizontal(line, x)`。
+   `MultiParagraph` / `TextLayoutResult` 两层是转发。**分叉版没有自己的几何逻辑。**
+2. **同进程平台对照**（`theLineEndExtensionComesFromThePlatformNotFromTheFork`）：
+   在裸 `android.text.StaticLayout` 上（完全不经过 Compose，行高 63 = 字体自然度量）
+   跑同一批问题，**行尾延伸与「max 胜出」平局规律逐条复现**：`[0,6)` 的 bounds
+   `RectF(0.0, 0.0, 320.0, 126.0)`——right = 320 = layout 宽，bottom = 126 = `lineBottom(1)`。
+
+**所以这套行为源自平台 `android.text.Layout`，与"哪个 Compose"无关。**
+这证明的是"行为源自平台"，**不是**"官方 Compose 实测一致"——两者强度不同，别记成一样。
+
+### 9.9 变异对照矩阵（`SelectionGeometryContractTest`，21 条，`emulator-5554` 实跑）
+
+| # | 变异 | 红集合 | 失败消息原文（摘） | 判定 |
+| --- | --- | --- | --- | --- |
+| MUT-S1 | `renderPage` 的 `append("\n\n")` → `append("\n")` | **2 条** | `结构算出的注入分隔符位置 5 上不是两个 \n：text='短句一行。\n很长的一段：…' expected:<\n[\n]> but was:<\n[很]>`；`注入分隔符上的 bounds-中心往返居然成立了 1 次` | 承重 |
+| MUT-S2 | 整条删掉 `if (!firstSegment) append("\n\n")` | **2 条**（同上两条） | `expected:<[\n\n]> but was:<[很长]>`（两块直接相接） | 承重 |
+| MUT-S3 | 删掉 `segmentText` 的 `removeSuffix("\n")` | **全绿 21/21** | — | **本节无哨兵**（本节按同一个 `segmentText` 结构性算偏移，两边一起变、自洽）。它的哨兵在 §7.1 的 **MUT-F**，不在这里 |
+| MUT-S4 | 夹具退化成"一个裸长块"（= 在裸字符串上测的形态） | **10 条** | `夹具没有跨块页，注入的 \n\n 等于没测：[page0(… runs=1 …), …]`；`没有含注入分隔符的页面` | 承重（§9.1） |
+
+**MUT-S1 的第一轮结果必须如实记着：按文本搜索分隔符的那一版，MUT-S1 是 21/21 全绿。**
+红集合从空变成 2 条，靠的是把分隔符定位从"文本搜索"改成"结构重算"（§9.2）——
+**这是本节唯一一次由变异对照直接改掉测试设计的地方。**
