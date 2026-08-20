@@ -1,0 +1,118 @@
+package tech.illusion.inkspace.ui.reader
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.Density
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.pico.spatial.ui.design.PicoTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import tech.illusion.inkspace.book.BookFormat
+import tech.illusion.inkspace.book.BookMeta
+import tech.illusion.inkspace.book.Chapter
+import tech.illusion.inkspace.book.Paragraph
+import tech.illusion.inkspace.book.ParsedBook
+import tech.illusion.inkspace.book.layout.Typography
+import tech.illusion.inkspace.data.ProgressDao
+import tech.illusion.inkspace.data.ProgressEntity
+import tech.illusion.inkspace.data.ProgressRepository
+
+/**
+ * `ReaderScreen` 的**重排触发路径**。
+ *
+ * 这是 Important-1 的哨兵。被它抓住的 bug 是：`vm.onLayoutChanged` 只挂在 `PageSurface` 的
+ * `onTextAreaChanged` 上时，改字号只会让 `aligned` 与 `BasicText` 的样式立刻更新，而 `vm`
+ * 手里还是**旧分页**——`renderPage` 的 `require` 仍然通过（`aligned` 自洽），于是静默分叉：
+ * 按旧字号切出来的 `LineBox` 用新字号去渲染。
+ *
+ * 纯 JVM 那条 `changingTypographyRepaginatesAndKeepsThePosition` 只能钉住
+ * `ReaderViewModel.onLayoutChanged` **被调用之后**的行为；"它到底会不会被调用"是
+ * `ReaderScreen` 的接线问题，只有把整个 composable 组合起来才测得到。
+ */
+@RunWith(AndroidJUnit4::class)
+class ReaderScreenRelayoutInstrumentedTest {
+
+    @get:Rule
+    val rule = createComposeRule()
+
+    /** 纯内存 DAO。本文件不测持久化，它只是让 `ProgressRepository` 能被构造出来。 */
+    private class InMemoryProgressDao : ProgressDao {
+        private var stored: ProgressEntity? = null
+        override suspend fun upsert(progress: ProgressEntity) {
+            stored = progress
+        }
+
+        override suspend fun byBook(bookId: String): ProgressEntity? =
+            stored?.takeIf { it.bookId == bookId }
+    }
+
+    @Test
+    fun changingTypographyRepaginatesThroughTheScreen() {
+        // 一章 24 段、每段 50 字。段落刻意短，好让每页装进多个块段（块间空行也参与分页）。
+        val book = ParsedBook(
+            meta = BookMeta(title = "夹具", format = BookFormat.TXT),
+            chapters = listOf(Chapter("第一章", 0)),
+            blocks = List(24) { Paragraph("甲乙丙丁戊".repeat(10)) },
+        )
+        val vm = ReaderViewModel(book, ProgressRepository(InMemoryProgressDao()), BOOK_ID)
+        val flushScope = CoroutineScope(Dispatchers.Main)
+        var fontSizePx by mutableFloatStateOf(30f)
+
+        rule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(2.625f)) {
+                PicoTheme {
+                    ReaderScreen(
+                        vm = vm,
+                        blocks = book.blocks,
+                        // paragraphSpacingPx 传 0f：ReaderScreen 自己会过
+                        // withBlankLineParagraphSpacing，这也顺带验证了那一步真的在做。
+                        typography = Typography(fontSizePx, 1.6f, 0f, "instrumented"),
+                        flushScope = flushScope,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        // 先翻两页，好让"位置不丢"这件事有内容可测（停在第 0 页时它恒真、测不出东西）。
+        rule.runOnIdle {
+            vm.nextPage()
+            vm.nextPage()
+        }
+        rule.waitForIdle()
+
+        val before = vm.state.value
+        assertNotNull("首帧之后必须已经分好页", before.page)
+        assertTrue("fixture 应被拆成多页：${before.pagesInChapter}", before.pagesInChapter > 2)
+        assertTrue("应该已经翻到第 3 页：${before.pageInChapter}", before.pageInChapter == 3)
+        val anchorBefore = before.page!!.startAnchor
+
+        // 只改排版，容器尺寸一动不动。这就是 Important-1 的那条路径。
+        rule.runOnIdle { fontSizePx = 60f }
+        rule.waitForIdle()
+
+        val after = vm.state.value
+        assertTrue(
+            "字号翻倍后页数必须变多（这一句就是 Important-1 的哨兵）：" +
+                "${before.pagesInChapter} -> ${after.pagesInChapter}",
+            after.pagesInChapter > before.pagesInChapter,
+        )
+        val page = after.page!!
+        // 夹具里没有零长度块，所以"原位置落在新页的 [startAnchor, endAnchor) 内"成立。
+        assertTrue("页首不得晚于原位置：${page.startAnchor} vs $anchorBefore", page.startAnchor <= anchorBefore)
+        assertTrue("页尾必须晚于原位置：${page.endAnchor} vs $anchorBefore", anchorBefore < page.endAnchor)
+    }
+
+    private companion object {
+        const val BOOK_ID = "instrumented-book"
+    }
+}

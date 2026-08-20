@@ -23,10 +23,23 @@ class FakeProgressDao : ProgressDao {
     /** 模拟"库里已经存着上次会话的进度"。不计入 [writes]。 */
     var seeded: ProgressEntity? = null
 
+    /**
+     * 置为非 null 后，**下一次** [byBook] 会抛出它（模拟读盘故障）。只生效一次。
+     *
+     * 用来测 `ReaderViewModel.restore()` 的失败路径：读不出存档时必须按"新书"处理并照常
+     * 置位 `restored`，否则一次瞬时故障会让整程都不落盘。
+     */
+    var failNextRead: Throwable? = null
+
     override suspend fun upsert(progress: ProgressEntity) {
         writes += progress
     }
 
-    override suspend fun byBook(bookId: String): ProgressEntity? =
-        writes.lastOrNull { it.bookId == bookId } ?: seeded?.takeIf { it.bookId == bookId }
+    override suspend fun byBook(bookId: String): ProgressEntity? {
+        failNextRead?.let { boom ->
+            failNextRead = null
+            throw boom
+        }
+        return writes.lastOrNull { it.bookId == bookId } ?: seeded?.takeIf { it.bookId == bookId }
+    }
 }

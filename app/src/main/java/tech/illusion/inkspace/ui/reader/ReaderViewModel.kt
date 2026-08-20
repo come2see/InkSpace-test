@@ -96,6 +96,19 @@ data class ReaderState(
  * 绝不用 `BookIndex.globalOffset` 判等或排序：它在**每个块边界**上都是多对一
  * （见 `BookIndex.globalOffset` 的 KDoc）。本类里 `globalOffset` 只经由 [BookIndex.percent]
  * 出现一次，那是它唯一允许的用途。
+ *
+ * ### ⚠️ 线程约束：**主线程限定，本类不做任何同步**
+ *
+ * [anchor] / [pages] / [chapterIndex] / [restored] 都是普通 `var`，没有 `@Volatile`、
+ * 没有锁、没有并发容器。当前接线下两个写入源（`ReaderScreen` 的
+ * `LaunchedEffect { restore() }` 与布局回调驱动的 [onLayoutChanged]）**都在 Main 上**，
+ * 翻页回调也来自手势，所以事实上是单线程的。
+ *
+ * **把分页挪到后台协程（换字号时不卡主线程是很自然的动机）就会破坏这一点**：
+ * `Paginator.paginate` 本身是纯函数、可以在别的线程跑，但**跑完之后写回这四个字段必须回到
+ * Main**。同模块的 `ComposeLineBreaker` 为此专门用了 `ConcurrentHashMap` 并写进 KDoc；
+ * 本类没有那层保护，所以约束只能靠这段话。[state] 是 `MutableStateFlow`，它自己是线程安全的，
+ * **但那不覆盖上面四个字段**——别被它误导。
  */
 class ReaderViewModel(
     private val parsed: ParsedBook,
@@ -140,9 +153,24 @@ class ReaderViewModel(
      * 记成阅读位置——守卫 (2b) 就是为此存在的（见类 KDoc）。
      *
      * 库里没有记录时按"从头开始"处理，[restored] 同样置位：那也是一个还原完毕的结果。
+     *
+     * ### 读盘失败**也**算还原完毕（`runCatching` 的理由）
+     *
+     * `progressRepo.load` 会把数据库异常原样抛出。早先这里裸调它，于是读盘失败有两个后果：
+     * 异常经 `LaunchedEffect { restore() }` 向上传播（很可能崩在阅读页上），而且
+     * [restored] **永远停在 false**——即使不崩，此后一次 record 都不会发生，用户这一整程
+     * 阅读的位置全部丢失。
+     *
+     * 现在按"无可用存档"处理：回落 `Anchor.START` 并置位 [restored]。判断依据是
+     * **"读不出存档"与"这是一本新书"对用户是同一件事**——都从头开始读，而且此后的 record
+     * 必须照常工作，否则会把一次瞬时读失败放大成"整程不落盘"。
+     *
+     * 代价是异常被吞掉：真有持续性的数据库故障时，表现为"每次打开都从头开始"而不是崩溃。
+     * 这个方向是刻意选的（可用性优先），**但它确实让故障变得不可见**；要诊断得靠
+     * `ProgressRepository.flush` 那一路——它按契约第 4 条仍然不吞异常。
      */
     suspend fun restore() {
-        anchor = progressRepo.load(bookId) ?: Anchor.START
+        anchor = runCatching { progressRepo.load(bookId) }.getOrNull() ?: Anchor.START
         restored = true
         relayout()
     }
@@ -151,7 +179,13 @@ class ReaderViewModel(
      * 把待写值落盘。定时器与 `Activity.ON_PAUSE` 用。
      *
      * **不吞异常**（`ProgressRepository.flush` 的契约第 4 条）：数据库出错会原样抛出，
-     * 但待写值保留，下一次 [flush] 仍能把同一个位置落盘。
+     * 但待写值保留，**只要还有下一次 [flush]**，同一个位置仍能落盘。
+     *
+     * ⚠️ **"下一次"不是自动的，它是调用方的责任。** 裸写
+     * `LaunchedEffect { while (true) { delay(15_000); vm.flush() } }` 的话，第一次瞬时数据库
+     * 故障就会终止这个循环（并向上传播），此后**再也没有下一次**——"待写值保留"这条性质就
+     * 白给了。定时循环必须把这一句包在 `runCatching` 里。`ReaderScreen` 的 `onDispose`
+     * 那一路已经这么做了；定时器归 Task 11，见 `ReaderScreen` 的 KDoc。
      *
      * ⚠️ **离开阅读器时必须显式调用一次。** 阅读器与书架是同一个 Activity 里的 Compose 分支
      * 切换，返回书架**不触发** `ON_PAUSE`，而定时 flush 的 `LaunchedEffect` 会随阅读器一起被
@@ -237,11 +271,23 @@ class ReaderViewModel(
             if (isDegenerate(candidate)) {
                 // 成因 2（视口瞬态）：内容是好的，换哪一章都排不出来，早退别白扫。
                 //
-                // **这一句实测无哨兵，而且是行为等价的**（变异 M8b：删掉它 12 条用例全绿）。
+                // **这一句实测无哨兵，而且是行为等价的**（变异 M8b：删掉它 14 条用例全绿）。
                 // 原因是本循环在候选页退化时**从不提交任何状态**：走成因 2 早退返回 false，
                 // 或走成因 1 一路扫到章表边界同样返回 false——两条路径的可观测结果完全相同，
                 // 只差扫描的章数。留着它是为了表达"视口没准备好时不该假装在找空章"，
                 // **不要把它当成一道防线**。
+                //
+                // 复审把等价性证得更强（4000 组随机输入零反例）：**健康视口下这个 true 分支
+                // 根本不可达**。结构性原因是 `Paginator` 对任何 `text.isNotEmpty()` 的块必产出
+                // 至少一个 `LineBox`，而 [hasRenderableText] 与 `paginate` 用的是**逐字相同**的
+                // clamp，所以"候选页退化"与"候选章无可排文本"在健康视口下互相等价。
+                // 唯一可达路径是"病态视口 + 当前章是空章"，那条路径上两种写法的三个检查点一致。
+                //
+                // ⚠️ **但它不是惰性的：那条不变式一旦被破坏，它会从"无害"翻转成"有害"。**
+                // 若将来某个 `LineBreaker` 对非空文本给不出正的 end，或 `Paginator` 新增
+                // "跳过某类块"的规则，就会出现"候选页退化但候选章确实有可排文本"的状态——
+                // 此时本句会在**继续扫章本可以找到好章**的情况下提前 `return false`，翻页卡住。
+                // 改动上述任何一处时，必须重新判定这一句该留还是该删。
                 //
                 // 而 [relayout] 里同构的那一处分成因**是承重的**（变异 M8a：删掉它
                 // `aDegenerateViewportDoesNotRecordAndDoesNotLoseThePosition` 立刻变红），

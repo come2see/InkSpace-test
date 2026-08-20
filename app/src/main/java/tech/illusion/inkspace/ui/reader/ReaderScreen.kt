@@ -11,26 +11,25 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tech.illusion.inkspace.book.Block
 import tech.illusion.inkspace.book.android.ComposeLineBreaker
 import tech.illusion.inkspace.book.layout.Paginator
 import tech.illusion.inkspace.book.layout.Typography
 import tech.illusion.inkspace.book.layout.Viewport
-
-/** 定时落盘周期。摘下头显直接断电最多丢这么久的阅读位置。 */
-private const val FlushIntervalMs = 15_000L
 
 /**
  * 阅读页容器：正文区 + 底部 chrome。
@@ -49,25 +48,58 @@ private const val FlushIntervalMs = 15_000L
  * 是阅读页第一次渲染就崩；而这个 helper 是幂等的（对已对齐的输入原样返回同一个值），
  * 调用方多做一次也无害。
  *
+ * ### ⚠️ 重排的触发路径：视口**与**排版都要能触发
+ *
+ * `vm.onLayoutChanged` **不能**只挂在 `PageSurface` 的 `onTextAreaChanged` 上。那样接线时
+ * `typography` 变化只会让 [aligned] 与 `BasicText` 的样式立刻更新，而 `vm` 手里还是**旧分页**——
+ * 而且 `renderPage` 的 `require` 仍然通过（[aligned] 自身是自洽的），于是**静默分叉**：
+ * 按旧字号切出来的 `LineBox` 用新字号去渲染，页底溢出且逐行文本与切片错位。
+ * `ReaderViewModel.onLayoutChanged` 的 KDoc 把"改字号"列为触发条件，那条路径必须真的存在。
+ *
+ * 因此把最近一次视口存进 [textArea]，由 `LaunchedEffect(vm, paginator, aligned, area)` 统一
+ * 驱动重排——**视口变、排版变、断行器实例变**都会重新走一遍分页，位置由锚点保住。
+ * 由 instrumented 用例 `changingTypographyRepaginatesThroughTheScreen` 钉住
+ * （把这一路改回"只挂在 onTextAreaChanged 上"即变红）。
+ *
  * ### 离开阅读器时的 flush
  *
- * 定时 flush 挂在 `LaunchedEffect` 上，会随本 composable 一起被取消；而阅读器与书架是同一个
- * Activity 里的分支切换，返回书架**不触发** `ON_PAUSE`。于是"离开阅读器"这个动作若不显式
- * flush，就一次都不会落盘，随后打开另一本书的 record 会把上一本的待写值冲掉
- * （`ProgressRepository` 契约第 3 条：待写值只有一格）。
+ * 阅读器与书架是同一个 Activity 里的分支切换，返回书架**不触发** `ON_PAUSE`。于是"离开
+ * 阅读器"这个动作若不显式 flush，随后打开另一本书的 record 会把上一本的待写值冲掉
+ * （`ProgressRepository` 契约第 3 条：待写值只有一格、不按 bookId 分桶）。
  *
- * 因此本函数要求传入 [flushScope]——**一个生命周期长于阅读器分支的作用域**（Activity 级或
- * Application 级；不能是 `rememberCoroutineScope()`，那个会跟着一起被取消），并在
- * `DisposableEffect` 的 `onDispose` 里用它 flush 一次。
+ * **主次要分清**（这是两重机制，不是一重）：
  *
- * `CoroutineStart.UNDISPATCHED` 是刻意的：它让协程体在 `onDispose` 内**同步**执行到第一个真正
- * 的挂起点，于是 `ProgressRepository.flush` 在锁内取待写值快照这一步发生在 `onDispose` 返回
- * 之前——换书时新书的第一次 record 一定晚于这个快照。
+ * - **主机制在 Task 11**：换书前 `await` 一次 `vm.flush()`，然后才构造下一本书的 ViewModel。
+ *   这条是**确定性**的，能彻底关掉下面那个残余窗口。
+ * - **本函数这一路是尽力而为的第二道**：`DisposableEffect` 的 `onDispose` 里用 [flushScope]
+ *   flush 一次。`CoroutineStart.UNDISPATCHED` 让协程体在 `onDispose` 内**同步**执行到第一个
+ *   真正的挂起点，于是 `ProgressRepository.flush` 在锁内取待写值快照这一步发生在 `onDispose`
+ *   返回之前（复审已核对 kotlinx 1.9.0 源码：`withLock` 是 `suspend inline`，`lock` 在未占用时
+ *   走 `tryLock` 快路径、不挂起）。**残余窗口**：若此刻恰有另一次 flush 持着那把锁，
+ *   `withLock` 会真的挂起，快照就晚于 `onDispose` 返回；新书的 record 若抢在快照之前，
+ *   上一本的位置仍会丢。
  *
- * **残余窗口（未消除，实测未做）**：若此刻恰有另一次 flush 持着 `ProgressRepository` 的锁，
- * `mutex.withLock` 会真的挂起，快照就晚于 `onDispose` 返回。此时若新书的 record 抢在快照之前，
- * 上一本的位置仍会丢。要彻底关掉这个窗口，得由 Task 11 在构造下一本书的 ViewModel **之前**
- * `await` 一次 `vm.flush()`（`suspend fun flush()` 就是留给这条路径的）。
+ * ### ⚠️ [flushScope] 填错是**静默**失败
+ *
+ * 判据是**在哪一层 `remember`**，不是"是不是 `rememberCoroutineScope()`"——
+ * 在 `AppRoot`（阅读器分支之外、始终留在组合中）取的 `rememberCoroutineScope()`
+ * 生命周期是够的；在阅读器分支内部取的就不够。
+ *
+ * 填错的后果没有任何信号：`launch(start = UNDISPATCHED)` 在**已取消**的作用域上
+ * **一行都不执行**（不是"延迟执行"、不是抛异常），连日志都没有。
+ * **这条护栏是散文，不是可执行断言**，本仓库已两次判定"仅靠注释的护栏不算护栏"——
+ * 这里接受这个弱点：作用域的生命周期在这个边界上无法用可执行断言表达
+ * （`onDispose` 运行时作用域可能刚好还没被取消，检查会漏；已取消时检查本身也在一个
+ * 不执行的协程体内）。真正的保障是上面那条"主机制在 Task 11"。
+ *
+ * ### 定时 flush **不在这里**
+ *
+ * 定时落盘归 Task 11（它的计划里已有 10s 定时器 + `ON_PAUSE`，而且它才拿得到
+ * `LifecycleOwner`）。本函数早先自带一个 15s 定时器，那是越界且会与 Task 11 的那个**同时跑
+ * 两份**，已删除。Task 11 写那个循环时**必须**把 `vm.flush()` 包在 `runCatching` 里：
+ * `flush` 按契约第 4 条故意不吞异常，裸写 `while(true){ delay(); flush() }` 会因一次瞬时
+ * 数据库故障**永久终止**循环（并向上传播），此后"待写值保留、下一次 flush 仍能落盘"这条
+ * 性质就没有"下一次"可依。
  *
  * @param typography 基础排版参数。**不需要**调用方先对齐段间距，本函数会做。
  * @param flushScope 生命周期长于阅读器分支的作用域，用于离开阅读器时落盘。
@@ -88,19 +120,16 @@ fun ReaderScreen(
     // 段间距对齐后的那一份，交给 Paginator 与 renderPage 的都是它，不是入参。
     val aligned = remember(breaker, typography) { breaker.withBlankLineParagraphSpacing(typography) }
 
+    // 最近一次正文可用区（整数 px）。null 表示还没被测量过。
+    var textArea by remember { mutableStateOf<IntSize?>(null) }
+
     Column(modifier = modifier.fillMaxSize()) {
         PageSurface(
             page = state.page,
             blocks = blocks,
             breaker = breaker,
             typography = aligned,
-            onTextAreaChanged = { widthPx, heightPx ->
-                vm.onLayoutChanged(
-                    paginator,
-                    Viewport(widthPx.toFloat(), heightPx.toFloat()),
-                    aligned,
-                )
-            },
+            onTextAreaChanged = { widthPx, heightPx -> textArea = IntSize(widthPx, heightPx) },
             onPrev = vm::prevPage,
             onNext = vm::nextPage,
             modifier = Modifier
@@ -110,19 +139,28 @@ fun ReaderScreen(
         ReaderChrome(state = state, modifier = Modifier.fillMaxWidth())
     }
 
-    LaunchedEffect(vm) { vm.restore() }
-
-    LaunchedEffect(vm) {
-        while (true) {
-            delay(FlushIntervalMs)
-            vm.flush()
+    val area = textArea
+    // 视口、排版、断行器实例任一变化都要重排。见本函数 KDoc「重排的触发路径」。
+    LaunchedEffect(vm, paginator, aligned, area) {
+        if (area != null) {
+            vm.onLayoutChanged(
+                paginator,
+                Viewport(area.width.toFloat(), area.height.toFloat()),
+                aligned,
+            )
         }
     }
+
+    LaunchedEffect(vm) { vm.restore() }
 
     DisposableEffect(vm) {
         onDispose {
             // UNDISPATCHED：让待写值的快照在 onDispose 内同步取到，见本函数 KDoc。
-            flushScope.launch(start = CoroutineStart.UNDISPATCHED) { vm.flush() }
+            // runCatching：flush 按契约第 4 条不吞异常，而这里是 fire-and-forget——
+            // 抛出去只会走到 flushScope 的未捕获异常处理（很可能崩掉整个 App），
+            // 而"离开阅读器时落盘失败"不该有这个后果。待写值仍保留，Task 11 的定时器或
+            // 下一次显式 flush 还能把同一个位置写下去。
+            flushScope.launch(start = CoroutineStart.UNDISPATCHED) { runCatching { vm.flush() } }
         }
     }
 }

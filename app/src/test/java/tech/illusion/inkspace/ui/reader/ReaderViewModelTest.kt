@@ -68,8 +68,10 @@ class ReaderViewModelTest {
     private fun vm(book: ParsedBook = threeChapterBook()) =
         ReaderViewModel(book, repo, BOOK_ID)
 
-    private fun ReaderViewModel.layout(vp: Viewport = viewport) =
-        onLayoutChanged(paginator, vp, typography)
+    private fun ReaderViewModel.layout(
+        vp: Viewport = viewport,
+        ty: Typography = typography,
+    ) = onLayoutChanged(paginator, vp, ty)
 
     // ── 翻页与跨章 ──────────────────────────────────────────────────────────────
 
@@ -311,6 +313,76 @@ class ReaderViewModelTest {
     }
 
     @Test
+    fun restoreArrivingBeforeTheFirstLayoutStillLandsOnThePersistedPage() = runTest {
+        // 次序与本文件其余用例**相反**：restore 先到、视口后到。生产里两个触发源
+        // （LaunchedEffect { restore() } 与布局回调）互不排序，所以这一侧交错必须也测。
+        // 它走的是 relayout 在 `paginator == null` 时早退的那条路——其余用例一条都走不到。
+        val vm = vm()
+        dao.seeded = entity(Anchor(1, 45))
+
+        vm.restore()
+
+        assertNull("还没有视口，不该有页面", vm.state.value.page)
+        repo.flush()
+        assertTrue("还没 publish 过，不该有任何写入", dao.writes.isEmpty())
+
+        // 首次布局到达后才 publish，位置必须是还原来的那个。
+        vm.layout()
+        assertEquals(Anchor(1, 30), vm.state.value.page!!.startAnchor)
+        assertEquals("第二章", vm.state.value.chapterTitle)
+        repo.flush()
+        assertEquals(
+            Anchor(1, 30),
+            dao.writes.single().let { Anchor(it.blockIndex, it.charOffset) },
+        )
+    }
+
+    @Test
+    fun aFailedLoadIsTreatedAsNoSavedProgressAndStillAllowsRecording() = runTest {
+        // 读盘失败**不得**让 restore() 抛（它挂在 LaunchedEffect 上，抛出去就崩在阅读页），
+        // 也不得让 restored 停在 false——那会让此后一次 record 都不发生，
+        // 把一次瞬时读失败放大成"整程不落盘"。
+        val vm = vm()
+        dao.seeded = entity(Anchor(1, 30))
+        dao.failNextRead = IllegalStateException("database temporarily unavailable")
+        vm.layout()
+
+        vm.restore()
+
+        // 读不出存档 ⇒ 按新书处理，从全书开头开始。
+        assertEquals(Anchor(0, 0), vm.state.value.page!!.startAnchor)
+        // 关键：此后的 record 必须照常工作。
+        vm.nextPage()
+        repo.flush()
+        assertEquals(
+            Anchor(0, 30),
+            dao.writes.single().let { Anchor(it.blockIndex, it.charOffset) },
+        )
+    }
+
+    @Test
+    fun changingTypographyRepaginatesAndKeepsThePosition() = runTest {
+        val vm = vm()
+        dao.seeded = entity(Anchor(1, 30))
+        vm.layout()
+        vm.restore()
+        assertEquals(3, vm.state.value.pagesInChapter)
+        assertEquals(Anchor(1, 30), vm.state.value.page!!.startAnchor)
+
+        // 只改排版、视口不变。字号 10 → 20 ⇒ 每行 10 字 → 5 字、每页 3 行 → 1 行，
+        // 第二章 90 字 ⇒ 18 行 ⇒ 18 页；(1,30) 落在第 7 页（1 基）的页首。
+        // 段间距同步跟到 20：生产里它由 withBlankLineParagraphSpacing 保证等于一个行高。
+        val bigger = typography.copy(fontSizePx = 20f, paragraphSpacingPx = 20f)
+        vm.layout(ty = bigger)
+
+        val state = vm.state.value
+        assertEquals("改排版必须重新分页", 18, state.pagesInChapter)
+        assertEquals("第二章", state.chapterTitle)
+        assertEquals("位置不能因为改排版而丢", Anchor(1, 30), state.page!!.startAnchor)
+        assertEquals(7, state.pageInChapter)
+    }
+
+    @Test
     fun aChapterTableThatOverrunsTheBlockListDoesNotCrash() = runTest {
         // 章表末端超过 blocks.lastIndex（章表与块流不同步）。第 0 块是零长度块，所以
         // paginate 返回单空页、判成因的那一步真的会被走到——hasRenderableText 若不先 clamp，
@@ -323,9 +395,13 @@ class ReaderViewModelTest {
         vm.layout()
         vm.restore()
 
-        // 全书排不出任何一行，所以没有可显示的页；关键是不崩、不写进度。
+        // 全书排不出任何一行，所以没有可显示的页；**本条守的是"不崩"**。
         assertNull(vm.state.value.page)
         repo.flush()
+        // ⚠️ 这一句成立的机制**不是**守卫 (2a)：`relayout` 走成因 1 分支后两个方向的
+        // `moveToChapter` 都返回 false，于是 `publish()` **一次都没被调用过**，
+        // record 自然没发生。断言无害（它确实该是空的），但别把它读成 (2a) 的哨兵——
+        // (2a) 的哨兵是 aDegenerateViewportDoesNotRecordAndDoesNotLoseThePosition。
         assertTrue(dao.writes.isEmpty())
     }
 

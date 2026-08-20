@@ -71,6 +71,20 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling.preview)
+
+    // PageSurface / ReaderScreen 的三件事只有 Compose 运行时才知道：`BasicText` 实收的
+    // 约束宽是多少、排了几行、多高。靠推理会出错（本任务的 Critical-1 就是把一个条件句
+    // 当成了事实），所以这一层必须有 instrumented 用例。
+    //
+    // 上面 configurations.all 里那些 exclude **不会**打断它：ui-test 链上的
+    // androidx.compose.ui:ui 被 exclude 掉之后，同名包由 PICO 分叉版
+    // com.pico.spatial.ui:ui-android 提供，`createComposeRule()` 正常工作（已在 PICO
+    // 模拟器上实跑通过）。
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4-android:1.10.4")
+    // createComposeRule() 需要一个 ComponentActivity，它在这个 manifest-only 产物里。
+    debugImplementation("androidx.compose.ui:ui-test-manifest:1.10.4")
+    // 与 testImplementation 同理：instrumented 用例要实现 ProgressDao、构造 ProgressEntity。
+    androidTestImplementation("androidx.room:room-runtime:2.6.1")
 }
 
 configurations.all {
