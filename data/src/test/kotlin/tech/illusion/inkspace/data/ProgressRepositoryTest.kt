@@ -1,15 +1,21 @@
 package tech.illusion.inkspace.data
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tech.illusion.inkspace.book.Anchor
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ProgressRepositoryTest {
@@ -194,6 +200,101 @@ class ProgressRepositoryTest {
         repo.flush()
 
         assertEquals(listOf(9 to 4), dao.writes.map { it.blockIndex to it.charOffset })
+    }
+
+    /**
+     * 线程安全的最小 [ProgressDao]，只留"最后落盘的那一行"和写入次数。
+     *
+     * [upsert] 里的 `yield()` 是必需的：它在 `flush` 持锁期间制造一个真实挂起点，
+     * 让 `record` 有机会插进"比较—清空"之间。没有它，压力用例几乎不会命中那个窗口。
+     */
+    private class ConcurrentFakeDao : ProgressDao {
+        private val row = AtomicReference<ProgressEntity?>(null)
+        val writeCount = AtomicInteger(0)
+
+        override suspend fun upsert(progress: ProgressEntity) {
+            yield()
+            row.set(progress)
+            writeCount.incrementAndGet()
+        }
+
+        override suspend fun byBook(bookId: String): ProgressEntity? =
+            row.get()?.takeIf { it.bookId == bookId }
+
+        fun last(): ProgressEntity? = row.get()
+    }
+
+    /**
+     * **统计性回归网，不是确定性哨兵。** 守的是竞态 B：
+     * `flush` 收尾的"比较—清空"若不是原子的，`record` 可以插在两者之间，
+     * 刚记录的新锚点会被那次清空抹掉，且**没有人会重试**——阅读位置静默丢失。
+     *
+     * 竞态 B 只能靠真实多线程抢占触发，所以这里用有界压力代替确定性时序：
+     * 每轮一个记录者 + 两个 flush 者跑在 [Dispatchers.Default] 上，
+     * 全部 join 之后再补一次收尾 flush，然后断言**最后落盘的必须是最新锚点**。
+     *
+     * ### 为什么它没有假红模式
+     *
+     * 记录者按程序顺序写完最后一个锚点才结束，所以 join 之后 `pending` 只可能是
+     * 最新锚点、或已被 CAS 成功清空（CAS 成功 ⇒ 刚写进库的就是它比较的那个值 ⇒ 库里
+     * 已是最新）。两种情况下收尾 flush 之后库里都必须是最新锚点。断言失败 ⟺ 真的丢了更新。
+     *
+     * ### 已知弱点：可能**假绿**
+     *
+     * 命中率取决于机器核数与调度。**单核 runner 上可能一次都不命中而全绿**（漏抓）。
+     * 对回归网而言假绿是良性失败，假红才有害——所以这里接受它。
+     * 无假红实测：正确实现下连续 20 次运行全绿。
+     *
+     * ### 它顺带也盖到竞态 A，但**不可靠**，别拿它当 A 的哨兵
+     *
+     * 实测（把快照读移回锁外、CAS 保留）：**13 次运行里 8 次转红**，约 50–60%。
+     * 成因是读在锁外时 A 也会留下同样的终局（旧值落盘 + `pending` 已被 CAS 清空 ⇒
+     * 收尾 flush 无可写）。所以本用例是**两个竞态共用的统计网**，对 B 强（下面的数据）、
+     * 对 A 只有一半概率。
+     *
+     * 竞态 A 的可靠防线仍是 `a flush waiting for the lock reads pending at acquisition time`
+     * ——那条是确定性的、每次必红。两者互补：**这条不能替代它**。
+     *
+     * ### 实测灵敏度（本机，量级随机器与调度变化，见 ProgressRepository 里那张表的说明）
+     *
+     * - 把 CAS 改回非原子的 `if (pending.get() == snapshot) pending.set(null)`：
+     *   **8 次运行 8 次转红**，每次丢 2–5 轮 / 2000。典型签名 `final=1 expected=4 writes=1`
+     *   ——只写了一次、且写的是最旧的锚点，正是竞态 B 的 `[旧]` 签名。
+     */
+    @Test
+    fun `no concurrent record is lost by the compare and clear -- statistical stress net`() {
+        val rounds = 2000
+        val lost = mutableListOf<String>()
+
+        repeat(rounds) { round ->
+            val dao = ConcurrentFakeDao()
+            val repo = ProgressRepository(dao)
+            // 同一轮内锚点严格递增，charOffset 就能唯一标识"第几个"。
+            val anchors = (1..4).map { Anchor(round % 5, it) }
+            repo.record(bookId, anchors.first(), 0f)
+
+            runBlocking(Dispatchers.Default) {
+                val recorder = launch {
+                    anchors.forEach { a -> repo.record(bookId, a, 0f); yield() }
+                }
+                val flushers = List(2) { launch { repeat(3) { repo.flush(); yield() } } }
+                (flushers + recorder).joinAll()
+                repo.flush() // 收尾 flush：待写值若还在，必须在这里落盘
+            }
+
+            val finalRow = dao.last()
+            val expected = anchors.last()
+            if (finalRow == null || finalRow.charOffset != expected.charOffset) {
+                lost += "round=$round final=${finalRow?.charOffset} " +
+                    "expected=${expected.charOffset} writes=${dao.writeCount.get()}"
+            }
+        }
+
+        assertEquals(
+            "并发 record 被非原子的比较—清空抹掉了 ${lost.size}/$rounds 轮：${lost.take(5)}",
+            emptyList<String>(),
+            lost,
+        )
     }
 
     @Test

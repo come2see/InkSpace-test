@@ -74,6 +74,17 @@ class ProgressRepository(private val dao: ProgressDao) {
      * [Pending] 作为 data class 的**结构**相等。于是 flush 在途时收到一次**逐字段相同**的
      * [record]，现在**不再**被当作"已写过"而丢弃——待写值保留，下一次 flush 会再写一遍
      * （位置相同，只是刷新 `updatedAt`）。方向是更保守的：宁可多写一次，不冒丢 record 的风险。
+     * 写入上限不变：仍是每个 flush 周期至多 1 行，最坏两个周期写 2 行。
+     *
+     * ### 不变量：[record] **必须每次新分配一个 [Pending]**（否则 ABA 回来）
+     *
+     * `compareAndSet` 的正确性依赖"同一个 [Pending] 引用只会被 set 进去一次"。当前
+     * [record] 每次都 `Pending(...)` 新建对象，所以引用天然唯一，不存在 ABA。
+     *
+     * **将来若给 [Pending] 加对象池、缓存、`intern` 或复用同一实例**，就可能出现
+     * "A → B → 又回到同一个 A 实例"：flush 持着旧的 A 引用，CAS 会**误判成功**并清空一个
+     * 其实已经被改过又改回来的待写值，把中间那次 record 悄悄吃掉。届时必须改用带版本号的
+     * 快照（例如 `Pending` 里加单调递增 seq）或换成加锁路径。**不要只是把对象复用加上去。**
      */
     private val pending = AtomicReference<Pending?>(null)
 
@@ -137,9 +148,18 @@ class ProgressRepository(private val dao: ProgressDao) {
             //   锁外      CAS        yield  353/20000   [新,旧]     ← CAS 挡不住竞态 1
             //   锁内      非原子     yield  1565/20000  [旧]        ← CAS 是竞态 2 的唯一解
             //
-            // 即两条修复各挡一个竞态，缺一不可；只有"锁内读 + CAS"是 0。**竞态 2 没有常规
-            // 回归哨兵**：它同样需要真正的多线程抢占，而 CAS 之后已无"两步"可退化，
-            // 原子性由 JDK 原语保证而非由测试保证。详见 task-9-report.md。
+            // 即两条修复各挡一个竞态，缺一不可；只有"锁内读 + CAS"是 0。
+            //
+            // **这张表只主张"哪一格是 0"，不要引用它的绝对量级。** 陈旧率取决于机器核数、
+            // 调度与探针本身（探针的假 DAO 里有 `yield()`，真实 Room I/O 不同构）。复审用
+            // 独立同构探针复现时，各格量级与这里差 1.5~4 倍，R5/R6 两行的相对大小甚至反了；
+            // 唯一稳定复现的结论是"锁内读 + CAS = 0，缺任一条不为 0"。
+            //
+            // 回归网：竞态 2 由 `no concurrent record is lost by the compare and clear
+            // -- statistical stress net` 做**统计性**回归（有界压力，实测把 CAS 改回非原子
+            // 清空则 8/8 次运行转红）。它不是确定性哨兵，单核 runner 上可能假绿。
+            // 竞态 1 的确定性哨兵是 `a flush waiting for the lock reads pending at
+            // acquisition time`。详见 task-9-report.md。
             pending.compareAndSet(snapshot, null)
         }
     }
