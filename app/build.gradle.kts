@@ -68,6 +68,10 @@ dependencies {
     // 'InkSpaceDatabase'"。选择在这里补一份而不是把 :data 那条改成 api：改 api 会把整个
     // Room 表面积暴露给所有依赖 :data 的模块，而这里真正需要的只是能看见那个父类型。
     implementation("androidx.room:room-runtime:2.6.1")
+    // M2 导入队列。选型论证见 docs/superpowers/plans/2026-08-21-inkspace-m2-import-loop.md
+    // 「WorkManager 选型论证」；版本禁令（不许 2.11+，它会把 Room 顶到 2.7.0）见
+    // gradle/libs.versions.toml 的 workManager 注释与 m2-preflight.md 的双向对照。
+    implementation(libs.androidx.work.runtime.ktx)
 
     testImplementation(libs.junit)
     // ReaderViewModel 的状态机是纯逻辑（翻页边界、跨章、锚点定位、重排后保位），
@@ -94,6 +98,9 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest:1.10.4")
     // 与 testImplementation 同理：instrumented 用例要实现 ProgressDao、构造 ProgressEntity。
     androidTestImplementation("androidx.room:room-runtime:2.6.1")
+    // TestListenableWorkerBuilder / WorkManagerTestInitHelper：Task 10 用它在设备上驱动
+    // ImportWorker 而不依赖真实调度。
+    androidTestImplementation(libs.androidx.work.testing)
 }
 
 configurations.all {
