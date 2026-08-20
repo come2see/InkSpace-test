@@ -310,10 +310,27 @@ interface FileSource {
    ░ ●───────────────────  12章 3/14 · 41% ░
 ```
 
-**一静一动**：正文区不透明、无材质、无动效、无边框；所有 chrome 使用 SpatialUI 磨砂材质悬浮。
-射线离开面板 3 秒后 chrome 整体淡出，射线回归即淡入。
+> **⚠️ 本节的"一静一动"已被真机反馈推翻（2026-08-20）。** 保留原文并在下方记录更正，
+> 因为"为什么不这么做"比一段干净的现状更有用。
 
-正文区**刻意不使用 `backgroundMaterial`**：透出的环境纹理会破坏长文阅读所需的稳定对比度。
+**原设计（已撤回）**：正文区不透明、无材质、无动效、无边框；所有 chrome 使用 SpatialUI 磨砂材质悬浮。
+射线离开面板 3 秒后 chrome 整体淡出，射线回归即淡入。正文区刻意不使用 `backgroundMaterial`。
+
+**更正后的设计**：**整块面板统一一个颜色**（`LocalInkPaper.background`），顶栏与底栏都不使用磨砂材质。
+
+撤回的两条理由都是真机实测得出的：
+
+1. **`Modifier.backgroundMaterial()` 会破坏面板圆角。** 它不走 Compose 绘制——SDK 在 `placeWithLayer`
+   中设 `SpatialGraphicsLayerScope.backgroundMaterial`，由合成器按该节点的**矩形边界**渲染、**没有 shape 参数**，
+   因而逃出窗口容器的圆角裁剪，把本该圆的下角盖成直角。普通 `Modifier.background(...)` 是 Compose 绘制，会被容器正常裁圆。
+2. **三段配色在真机上明显割裂**：正文米色、顶栏与底栏两段灰（顶栏灰其实是"未画背景、露出容器自身 `Material.Regular`"，
+   底栏灰才是显式的 `backgroundMaterial`）。用户直接要求整页统一一色。
+
+**圆角不由应用自己画**：容器已提供，且系统半径不可获取（`dumpsys` 里该窗口 `cornerRadius = -1.0`，
+`ContainerProperties` 未暴露），自己猜一个半径会在一台设备上看着对、在另一台上错。
+
+**已知未验证**：`PaperSepia` / `PaperNight` 两套纸主题无真机截图；深色纸上跟随 `PicoTheme` 的"‹ 书架"药丸
+最可能还需再调一次。本节改动**无可执行断言**——把 `backgroundMaterial()` 改回去不会让任何测试变红。
 
 ### 7.3 手势
 
