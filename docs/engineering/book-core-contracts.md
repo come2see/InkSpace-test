@@ -456,10 +456,40 @@ if (target == 0) return Anchor.START
 > **分类是可扩展的，不要把它记成"恰好三类"。** 当前 `whyItCannotBeOpened` 给出三类
 > （`BookFileMissingException` / `EmptyBookFileException` / `UnsupportedBookFormatException`），
 > 但这只是"今天已知的成因数"。谁给 `sniff` 加新的"非内容"拒收原因（不可读、权限不足……），要同时
-> 在那条哨兵用例里补一行、在 `whyItCannotBeOpened` 里补一个分支。**另有一类正在增补**：内容非零
-> 字节但全是空白的 `.txt` 会开成一张无解释的白页；它的判据**不在 `sniff` 侧**，而是在 `parse`
-> **之后**看 `blocks.isEmpty()`——也就是说这个"错误分类"体系有两个投放点，`sniff` 之后与 `parse`
-> 之后，别把它们混成一处。
+> 在那条哨兵用例里补一行、在 `whyItCannotBeOpened` 里补一个分支。
+>
+> **⚠️ 而"错误分类"这个体系有两个投放点，别把它们混成一处：**
+>
+> | 投放点 | 类数 | 判据在哪 | 类 |
+> | --- | --- | --- | --- |
+> | `sniff` **之后** | 三类 | `whyItCannotBeOpened`（重新求值文件事实） | `BookFileMissingException` / `EmptyBookFileException` / `UnsupportedBookFormatException` |
+> | `parse` **之后** | 一类 | `AppNavigator.open` 里 `if (book.blocks.isEmpty()) throw …` | `BlankBookFileException` |
+>
+> 第四类（`4cd0021` 加的）：**`BlankBookFileException`**，文案「这个文件里没有可读的文字，它可能
+> 只包含空格和换行。」判据在 `open` 里 `parse` **之后**、`bookIdOf` **之前**。它回答的是**第三个
+> 问题**——`sniff` 判"收不收"、`whyItCannotBeOpened` 判"拒收了该怎么说"，都不回答"解出来还剩不剩字"。
+>
+> - **为什么不复用 `EmptyBookFileException`**：那一类的文案会对一个 11 字节的文件声称"0 字节"，
+>   那是**假话**；两者的判据也确实不同（一个问"文件有没有字节"，一个问"解出来有没有字"）。
+> - **为什么在 `bookIdOf` 之前**：顺带继承"被拒收的文件不白算一次全量 SHA-256"这条性质（同 32MiB
+>   守卫的理由，见 `android-layout-and-reader-ui.md` §3.9 第 1 条的四件事顺序），
+>   于是哨兵能多断一条 `hashedFiles` 为空。
+> - **为什么不放进 `sniff` / `looksLikeText`**：那是"扩展判据"，`looksLikeText` 已两次裁掉那个方向
+>   （§5.4）；而且 `sniff` 只看前 4096 字节，"整份解出来还剩不剩内容"只有拿到 `parse` 的产物才知道。
+>
+> 触发它的**第一种**输入是只含空白字符的 `.txt`（换行 / 空格 / 制表符任意组合）——
+> `TxtParser.splitParagraphs` 滤掉空白段落，于是解出 0 块 0 章。哨兵、症状与那条用例
+> "先断言夹具前提"的写法见 `android-layout-and-reader-ui.md` §3.10。
+>
+> **这道闸顺带挡住的第二种输入：3 字节的纯 UTF-8 BOM 文件（`EF BB BF`）。**
+> 它不是 0 字节、`looksLikeText` 走**字节**口径（不是 `FF FE`/`FE FF`，NUL 比例 0）⇒ `sniff` 放行；
+> 而 `detect` 返回 `UTF-8`、解码后正好只剩一个 U+FEFF、被 `parse` 的 `removePrefix("﻿")` 剥掉
+> ⇒ 文本为空 ⇒ **`blocks = 0`** ⇒ 被本闸拒收。
+> **口径声明**：这一条由文档收口轮用 JVM 探针实测（`juniversalchardet 2.4.0`，与 `:book-core` 同一
+> 依赖坐标；只跑探测/解码链，未跑 Gradle），**但仓库里没有对应用例**——
+> 它是"这道闸顺带覆盖了什么"的记录，不是被钉住的契约。要钉就再加一条 `.txt` 只写 3 字节 BOM 的用例。
+> ⚠️ 别把它与**裸 UTF-16 BOM**（2 字节 `FF FE`）搞混：那一支 `detect` 报 `windows-1252`，
+> 解出 **1 块**乱码，**这道闸挡不住**（§5.7）。同样"只有一个 BOM"的文件，两种编码的结局相反。
 >
 > 因为 `parse` **不负责**判定格式，也**不保证**在非文本输入上抛异常：`String(bytes, UTF_8)` 把不可解码
 > 字节换成 U+FFFD，而 **U+0000 在 Java 里不算空白字符**、活过 `trim`/`filter`，于是一个 NUL 密集的二进制
@@ -531,18 +561,34 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
 - **`b0`/`b1` 两个条件都要判**，且刻意**不叫 `hi`/`lo`**：哪个字节是高位取决于字节序。只判 `b0` 会退化成
   "半个字节序"的判据——BE 的 ASCII 文本（`b0` 恒为 `0x00`）会被整段算成 NUL 而被拒（变异 R3 实测只打红 BE 用例，
   正是这个命名误导查出来的）。而"两个字节都为 0"这个条件本身与字节序无关，故 LE/BE 共用此分支。
-- **`units == 0 → true`**（只有 BOM、没有正文）：一个合法的空 UTF-16 文本文件，字节构成上无可指责，放行。
+- **`units == 0 → true`**（只有 BOM、没有正文）：**就这几个字节而言字节构成无可指责**，放行。
   **与 `sniff` 对 0 字节文件返回 `false` 不矛盾**：`sniff` 问"这个文件值得往下走吗"，`looksLikeText` 问
   "这段字节像文本吗"。所以 2 字节的纯 BOM 文件过得了 `sniff` 的门（`length() != 0`）再被放行；
   0 字节文件在 `sniff` 就被拦下，`looksLikeText` 那条 `head.isEmpty() → false` 因此**不可达**（仍自有用例）。
-  ⚠️ `units == 0 → true` 这一行**改成 `return false` 无任何用例变红**（deferred minor），别当成有哨兵。
+  ⚠️ **早先这里（以及源码注释里）写的是"一个合法的空 UTF-16 文本文件"，那句话对下游不成立，`4cd0021`
+  已改。** 放行没错，但它解不成空文本：`detect` 报 `windows-1252` ⇒ 一本 **1 块**的乱码书。见 §5.7。
+- ⚠️ **"`units == 0 → true` 改成 `return false` 无任何用例变红（deferred minor）"这句话是错的，本轮
+  按源码判读推翻。** `looksLikeText accepts a file that is nothing but a UTF-16 BOM` 的三条断言
+  （`utf16LeBom`、`utf16BeBom`、`utf16LeBom + 0x41`）**全都**落在 `units == 0` 这一支上
+  ——2 字节 / 3 字节输入的 `units` 分别是 0 和 `(3-2)/2 = 0`——改成 `return false` 它必红；
+  `4cd0021` 新增的 `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book`
+  第一条断言（`parser.sniff(file)` 为真）也会跟着红。**所以那一行是有哨兵的**，别当 deferred minor。
+  > **这条错在哪值得单记**：那条测试写于 `b0ce010`（当时 BOM 码元分支还不存在，它走的是**字节**口径），
+  > 而 `bd45f96` 加进码元分支时，它**静默变成了这一行的哨兵**；两者在 `bd45f96` 就已共存，
+  > 也就是说"零变红"在记下的当时**已经**是假的。这是"测试可以静默**获得**覆盖"这一形态，
+  > 与 `verification-methodology.md` §4「测过，但前提变了」同族，见那一节。
+  > 判读依据是当前源码的代码路径，**本轮没有重跑这次变异**（合并前不动源码、不跑 Gradle）。
 - **`readBytesUpTo` 而不是单次 `read(buf)`**：单次 `read` 允许短读，缓冲区尾部残留的填充 0 会被当成 NUL
   **既进分子又留在分母（双重放大）**，可能把正常文本误判成二进制。
   **诚实记录**：把 `copyOf(read)` 改回 `buf`（复原短读 bug）**无任何用例变红**——本地常规文件上 `read(4096)`
   稳定返回 4096，该分支不可达。截断**为什么必要**现在有测试（`looksLikeText judges only the bytes actually read`），
   截断**动作本身**仍只有代码审阅背书。
 
-### 5.4 两条 **KNOWN LIMITATION**：它们是故意的，不是待修的 bug
+### 5.4 两条 **KNOWN LIMITATION**（假阳性方向）：它们是故意的，不是待修的 bug
+
+> 本小节只管**假阳性**（判据太宽）这一族的两条。`4cd0021` 之后 `TxtParserTest` 里还有另外两条
+> `KNOWN LIMITATION`，管的是"判据与探测器不对齐"与"放行后下游解出乱码"，见 **§5.7**。
+> 数"一共几条 KNOWN LIMITATION"的时候别只看这里。
 
 `sniff` 的假阳性由两条命名以 `KNOWN LIMITATION -` 开头的用例**看管着**：
 
@@ -598,6 +644,37 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
 而**末尾单个 `\r\n` 是段内换行**——这条被 `normalizes CRLF and lone CR line endings` 显式钉住
 （它同时断言"任何块里都不残留 `\r`"）。
 
+### 5.7 另两条 **KNOWN LIMITATION**（`4cd0021` 新增）：把 §7.1 的两条边界变成可执行文档
+
+这两条与 §5.4 那两条**不是一族**：§5.4 钉的是"判据太宽"（假阳性），这两条钉的是"判据与探测器
+**不对齐**"和"放行之后下游解出来不是预期的东西"。
+
+| 用例 | 钉住什么 |
+| --- | --- |
+| `KNOWN LIMITATION - sniff rejects BOM-marked UTF-32 that the detector decodes fine` | `sniff=false` 但 `detect=UTF-32LE`、`parse` 解得对；同时用最后两条断言钉住**无 BOM 那一支是对齐的**（`looksLikeText=false` + `detect=UTF-8`），防止有人照着"UTF-32 都能解"的错印象去改判据。数据与机制见 §7.1 |
+| `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book` | 2 字节的裸 `FF FE`：`sniff=true`（`units == 0` 那一支）、`detect=windows-1252`、`parse` 解出 **1 块**内容为 `ÿþ`（U+00FF U+00FE）的乱码书 |
+
+**第二条的完整真相要一起记**（三步，缺一步就会得出错结论）：
+
+1. `looksLikeText` 对 `units == 0` 返回 `true` —— 就那 2 个字节而言无可指责（§5.3）；
+2. **但 juniversalchardet 要多于一个裸 BOM 才判得出 UTF-16**，实测 `detect(FF FE)` 返回
+   `windows-1252` ⇒ `parse` 里那句 `removePrefix("﻿")` **从不生效**（它剥的是解码后的 U+FEFF，
+   而这里两个 BOM 字节被当 latin-1 正文解成了两个字符）；
+3. ⇒ 解出来是 **1 块**乱码，**所以 `AppNavigator` 那道 `blocks.isEmpty()` 新闸门也挡不住它**
+   （块数是 1 而不是 0）。用户确实能打开它、看到一页乱码。
+
+**对照记住"同样只有一个 BOM，两种编码结局相反"**：3 字节的纯 **UTF-8** BOM 文件 `detect` 报 `UTF-8`、
+BOM 被剥掉 ⇒ **0 块** ⇒ 被 `BlankBookFileException` 挡住（§5.1）；2 字节的裸 **UTF-16** BOM
+`detect` 报 `windows-1252` ⇒ **1 块**乱码 ⇒ 挡不住。差别不在"有没有 BOM"，而在**探测器认不认得**。
+
+> **口径**：本节四个 `detect` 值（`windows-1252` / `UTF-32LE` / 无 BOM UTF-32 回落 / 纯 UTF-8 BOM）
+> 都在文档收口轮用 JVM 探针独立复核过一遍（`juniversalchardet 2.4.0`，未跑 Gradle），与用例断言一致。
+
+**两条都刻意不修**：改 UTF-32 那条要给 `hasUtf16Bom` 加 UTF-32 BOM 分支或按 32 位码元再数一遍，
+而这一档编码本仓库连一个真实样本都没有；改裸 BOM 那条要动探测/解码链（例如"裸 BOM 直接当 UTF-16
+处理"），风险大于收益。两条钉的都是**现状**：谁将来修好了，用例会变红——那时请连注释一起改，
+不要把断言放宽（同 §5.4 的提醒机制）。
+
 ---
 
 ## 6. `humanSize` 与错误消息（小但用户可见）
@@ -639,7 +716,10 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
 **修法**：先查 BOM，有 UTF-16 BOM 时按 **16 位码元**统计 NUL（只有 `0x0000` 码元计入），阈值 `0.3f` **未动**。
 
 **为什么开关是 BOM 而不是启发式**：`CharsetDetector` 恰好也只认带 BOM 的 UTF-16（§4.2）。两者用同一个开关，
-`sniff` 放行的范围就与探测器**解得开**的范围严格对齐，不会各自漂移。这个对齐由两条 UTF-16 用例的**第二条断言**
+`sniff` 放行的范围就与探测器**解得开**的范围**在 UTF-16 这一档上对齐**，不会各自漂移。
+（⚠️ 早先这里与源码 KDoc 都写"**严格**对齐"，`4cd0021` 已按实测弱化：**UTF-32 是已知的不对齐方向**
+——探测器认得、`sniff` 拒收。见下方那张两支表与 §5.7。）
+这个对齐由两条 UTF-16 用例的**第二条断言**
 （`assertEquals(false, looksLikeText(body))` —— **去掉 BOM 就该被拒**）钉住：`sniff` 不该比 `parse` 更宽容。
 
 **二进制拒识没有被削弱——证据表**：
@@ -651,10 +731,40 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
 | 空文件 / 目录 | — | **false** | `sniff rejects empty files and directories` |
 | 空字节数组 | — | **false** | `looksLikeText rejects empty input` |
 | 真实二进制 `/bin/ls`、`/bin/cat`、`/usr/lib/dyld` | — | **false**（原样），**前置 `FF FE` 强制走码元分支后仍 false** | 复审实测 |
-| **真 UTF-32LE 文件**（BOM `FF FE 00 00` 恰以 `FF FE` 开头 ⇒ 走码元分支） | — | **false**，中英文均 false | 复审实测 |
+| **真 UTF-32LE 文件**（BOM `FF FE 00 00` 恰以 `FF FE` 开头 ⇒ 走码元分支） | — | **false**，中英文均 false | 复审实测。⚠️ **这一行不属于"拒识没被削弱"的证据**——它是一次**假阴性**，见下方 |
 | 项目验收语料 `broken.bin.txt`（65,536 B） | 0.626 | **false**（0.626 ≥ 0.3） | 语料 agent 复算 |
 
-最后一行顺带说明一条边界：**UTF-32 不被支持，且会被 `sniff` 正确拒掉**（不是漏判成文本）。
+**⚠️ 关于 UTF-32 那一行：早先这里的结论是"UTF-32 不被支持，且会被 `sniff` 正确拒掉（不是漏判成文本）"。
+那句话对带 BOM 的那一支是错的，`4cd0021` 已更正**——它把一个真实的不对齐掩盖成了"正确拒收"。
+实现者对**编译后的 `book-core`** 跑 JVM 探针，两支行为不同：
+
+| 输入 | `sniff` | `CharsetDetector.detect` | `parse` 结果 | 是否对齐 |
+| --- | --- | --- | --- | --- |
+| `"AB".getBytes("UTF-32LE")`，**无 BOM**，8 字节 | `false` | **`UTF-8`**（⚠️ 见下方脚注：这是**回落**，不是识别） | `A` + 3 个 NUL + `B` + 3 个 NUL 的**乱码**（8 个码点） | **对齐**（两边都读不懂，`sniff` 的 `false` 与探测器的能力一致） |
+| **带 BOM** `FF FE 00 00` + UTF-32LE 正文（12 字节） | `false` | **`UTF-32LE`** | 正确解出 `AB` | **不对齐**——`sniff` 拒掉了解析器读得懂的文件 |
+
+> **脚注（文档收口轮用 JVM 探针复核，`juniversalchardet 2.4.0`）**：无 BOM 那一支
+> `UniversalDetector.getDetectedCharset()` 返回的是 **`null`**，`UTF-8` 来自 `CharsetDetector`
+> 自己那句 `if (name.isNullOrBlank()) return Charsets.UTF_8` 的**回落**。
+> 用例里那句 `assertEquals("UTF-8", CharsetDetector.detect(bodyLe).name())` 因此是对的，
+> 但别把它读成"探测器认出了 UTF-8"——**它什么都没认出来**。这个区别在 §4.2「为什么不猜」的
+> 语境下是承重的：回落是设计，不是识别能力。
+> （另：那 8 个码点里的 U+0000 **在 Java 里不算空白字符**、活过 `trim`，所以"解出来是乱码"里的
+> 乱码是**真有内容**的乱码——同 §5.1 那条 NUL 密集二进制的机制。生产路径上它在 `sniff` 就被拒了，
+> 走不到 `parse`。）
+
+**机制**：`hasUtf16Bom` 只看前两个字节 `FF FE`，而 UTF-32LE 的 BOM 是 `FF FE 00 00`，于是 16 位码元
+循环从 `00 00` 那**半个 BOM** 开始数，NUL 码元占比约 **0.6** ≥ 0.3 ⇒ 判二进制。
+**后果**：用户看到的是一个**假理由**——"它看起来不是纯文本文件"，而这恰好是本节开头那个 bug
+（"`sniff` 单方面撤销另一个模块的编码支持契约"）在 UTF-32 上**尚未修掉**的同形残留。
+
+**判据一个字节没动**（`sniff` / `looksLikeText` / `NUL_RATIO_THRESHOLD` 在 `4cd0021` 里逐字未改）
+——这一点要写明，因为"扩展判据"正是 `looksLikeText` 已两次拒绝过的方向（§5.4）。两支都由 §5.7 那条
+`KNOWN LIMITATION` 用例钉住。
+
+> ⚠️ **别把这两支并成一条。** 最终审查者曾把它们合并，声称"无 BOM 的 UTF-32 也是探测器正确返回
+> `UTF-32LE` 且 `parse` 成功"；实现者的探针推翻了它（无 BOM 时 `detect` 回落 `UTF-8`、解出乱码）。
+> 见 `verification-methodology.md` §5。
 
 **"新分支有没有静默架空既有用例"的三条独立证据**（这是 Task 5 的教训被制度化后的必查项）：
 
@@ -925,6 +1035,12 @@ clamp 之后循环体里的旧判断成了**不可达死代码**，一并删掉�
 **读法**：这些是"破坏哪一行 → 哪个测试变红"的实测落点，用途是**改动前知道该重跑哪条用例**。
 方法学（三步法、为什么第三步不能省）见 `verification-methodology.md` §1。
 
+> ⚠️ **表里出现的"恰好"、"唯一"、"零变红"这类排他量词，真值依赖测量当时的测试集形状**，
+> 而那是别人会改的东西：加一条新测试就可能让某一格从"恰好两条"变成三条、从"零变红"变成"一条"，
+> **而没有任何机制会让这张表变红**。本轮就查出一格是这么坏掉的（下面 `units == 0` 那一行）。
+> 引用本表时把它当"至少这些会红"读，不要当"只有这些会红"读；规则见
+> `verification-methodology.md` §4「测过，但前提变了」与其可执行规则第 5 条。
+
 ### 10.1 `TxtParser` / `looksLikeText`
 
 | 变异 | 变红的用例 |
@@ -956,7 +1072,7 @@ clamp 之后循环体里的旧判断成了**不可达死代码**，一并删掉�
 | 加 `%PDF` 魔数拦截 | `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries…` |
 | `looksLikeText` 对空数组返回 true | `looksLikeText rejects empty input` |
 | **`readBytesUpTo` 不再截断** | **零变红**（如实记录，§5.3） |
-| **`units == 0` 改成 return false** | **零变红**（deferred minor） |
+| **`units == 0` 改成 return false** | ~~零变红（deferred minor）~~ **这格是错的**：`looksLikeText accepts a file that is nothing but a UTF-16 BOM`（三条断言全落在这一支）必红，`KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book` 的 `sniff` 断言也红。判读依据是源码代码路径，本轮未重跑；成因见 §5.3 那条 ⚠️ |
 
 ### 10.2 `ChapterSplitter`
 
@@ -1059,10 +1175,14 @@ T1 唯一覆盖"整个块比一行还短、`ends` 只有一个元素"这条路�
 3. **G2 死断言是两条还是三条？** 见 §10.3 的黄框。**以"两条"为准**，`progress.md` 与修复轮 2 报告的"三条"
    是已被推翻的中间结论。
 4. **`readBytesUpTo` 的截断动作本身仍无端到端测试**（语义有测试，动作只有代码审阅背书）。
-5. **`units == 0 → true` 无哨兵**（改成 `false` 零变红）。
+5. ~~**`units == 0 → true` 无哨兵**（改成 `false` 零变红）。~~ **已推翻**：它有哨兵（两条），
+   见 §5.3 与 §10.1 那两处 ⚠️。保留原文作墓碑——这条正是"注释里的变异声称会因**新增/既有**
+   测试而失效"的实例。
 6. **`Paginator` 的 `LineBreaker` 越界契约在真断行器上未验证**——铺满不变式只在 Fake 上保证。
 7. **32 MiB 与 3× 峰值均未实测。**
 8. **无 BOM UTF-16、UTF-32、裸序号标题、繁体数字标题：M1 不支持，属于有意分期。**
+   ⚠️ 但 UTF-32 的"不支持"要分两支读：**带 BOM 的那一支探测器其实认得、`parse` 也解得对，
+   拒收发生在 `sniff`，用户看到的是假理由**；无 BOM 那一支两边都读不懂。见 §7.1 与 §5.7。
 
 ---
 

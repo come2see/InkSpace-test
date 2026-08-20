@@ -239,7 +239,10 @@ suspend fun flush() {
 5. 放行。等锁的那个 flush 必须写 **S2**。
 
 判据 `dao.writes == [S1, S2]`。读在锁外时它是 `[S1, S1]`。
-M9 实测：**恰好只有这一条转红**，失败信息 `expected:<[(5, 0), (6, 12)]> but was:<[(5, 0), (5, 0)]>`。
+M9 实测：**这一条每次必红**，失败信息 `expected:<[(5, 0), (6, 12)]> but was:<[(5, 0), (5, 0)]>`。
+（⚠️ 早先这里写的是"**恰好只有**这一条转红"——那与 §7.1 的 M9 那格自相矛盾：那里记的红集是
+**2 条**，压力网也会跟着红约 50%。按本轮约定改成"红集里有它、且它是确定性的那一条"；
+不要用排他量词。）
 三条前置断言（第一个 flush 挂住、第二个还活着、都还没写）保证时序真的成立；
 M8（改坏 gate 让它不挂起）实测这些守卫是活的。
 
@@ -257,8 +260,14 @@ M8（改坏 gate 让它不挂起）实测这些守卫是活的。
 **(1) 条件本身不是防御性冗余。** `dao.upsert` 是 suspend 的，本协程在它内部挂起的窗口里
 `record` 可以进来把待写值换成新值（`record` **不取 mutex**）。无条件清空会把那次新值一起丢掉，
 下一次 flush 看到 null 直接 return，**用户最后翻的几页永久不落盘**。
-由 `a record arriving while flush is in flight survives to the next flush` 钉住，
-并已实测：改成 `pending.set(null)`，恰好只有那一条转红（首轮矩阵 M1）。
+由 `a record arriving while flush is in flight survives to the next flush` 钉住。
+实测红集（`4cd0021` 复算的 M1）：**三条** ——
+`a record arriving while flush is in flight survives to the next flush`、
+`a flush waiting for the lock reads pending at acquisition time`、以及统计压力网（920/2000 轮）。
+⚠️ **早先这里写的是"恰好只有那一条转红（首轮矩阵 M1）"，已推翻**：那是 `548c2b4` 的数，
+后两条用例在 `7d36143` / `cc9ecc8` 才加进来，**排他量词从此静默变假**。结论（这个条件承重）不变、
+证据反而更强；假的只有"恰好只有一条"。成因分析见 §7.1 的 ⚠️ 与
+`verification-methodology.md` §4「第四种形态」。
 
 **(2) `if (pending == snapshot) pending = null` 这个写法本身有第二个竞态**，与"读要在锁内"
 **互相独立**：它是一次**读—改—写**，`record` 可以正好插在"比较通过"与"执行清空"之间，
@@ -382,7 +391,17 @@ PROBE V6 read-in-lock,   plain-clear, +yield stale=1565/20000  signatures={[1]=1
    | 变异体 | 实现者本机 | 复审（12 核另一台机） |
    |---|---|---|
    | 回退到原版写法（**结构相等 + 非原子**，`if (pending.get() == snapshot) pending.set(null)`） | 14 次 12 红（86%），0–5 轮 / 2000 | 10/10 红，6–10 轮 / 2000 |
-   | **只回退原子性、保留引用相等**（`if (pending.get() === snapshot) pending.set(null)`） | — | **8 次里只有 2 次转红**，每次仅丢 1 轮 / 2000 |
+   | **只回退原子性、保留引用相等**（`if (pending.get() === snapshot) pending.set(null)`） | **14 次运行只有 1 次转红**，且那次只命中 **1 轮 / 2000**（12 核，测时 load average ≈ **235**） | **8 次里只有 2 次转红**，每次仅丢 1 轮 / 2000 |
+
+   ⇒ **这张网对"只回退原子性"这一项，在实现者本机上多数运行是假绿的**（14 次里 13 次绿）。
+   这比第 2 条那种"忙的时候会漏抓"**严重得多**（源码注释里早先的措辞是"单核 runner 上可能假绿"，
+   `4cd0021` 已改）：那里说的是 86% 命中率的良性抖动，
+   这里是**约 7% 命中率**——把它当"原子性还在"的证据，等于把一次抛硬币当证明。
+   两台机器的口径一致（都只丢 1 轮 / 2000），差的是**命中频率**；`4cd0021` 已把这条余量写进
+   `ProgressRepository.flush` 的注释旁边。
+   > ⚠️ **不要把这两格读成"余量 2/2000 与 2/2000 轮"。** 最终审查者曾这样转述复审那一格，
+   > 那是**对"8 次运行里 2 次红、每次 1 轮 / 2000"的误读**——`2` 是运行次数，不是轮数。
+   > 本文（含蒸馏时）从未采纳那个读法，别在下一轮把它引进来。
 
    典型失败签名 `final=1 expected=4 writes=1` —— 只写了一次、写的是最旧锚点，正是竞态 B 的 `[旧]` 签名。
 
@@ -495,6 +514,8 @@ BUILD FAILED                            ← 立刻抓到
 > **一条重要的免责**：Task 9 上一轮所有变异实验都走 `mut2.py`，它跑的是完整的
 > `:data:testDebugUnitTest` 任务、**不带任何 `-x`**，Gradle 会检测到 `ProgressRepository.kt`
 > 变化并重打 jar。所以**上一轮的 8/8、13 次 M9 等数据不受这个陷阱影响**。
+> （⚠️ 这里提到的"8/8"只是说它**不是 jar 陷阱的产物**；那个数字本身已被后续重跑推翻，
+> 见 §2.8 第 2 条与 §7.1 的 ⚠️。两件事别混：**排除了一种假绿成因 ≠ 那个数字是对的**。）
 > 识别方法与代价的方法论版本见 `verification-methodology.md` §3.1。
 
 ### 4.2 `-Xjdk-release=11` 的三个探针 —— 含一个**单向验证陷阱**
@@ -863,7 +884,7 @@ ui-test 链上的 `androidx.compose.ui:ui` 被 exclude 掉之后，同名包由�
 
 | 变异 | 改动 | 转红条数 | 关键判读 / 失败消息 |
 |---|---|---:|---|
-| **M1** | `compareAndSet(snapshot, null)` → `set(null)` | **3** | 首轮为 1 条（`a record arriving…`：`expected:<[(5, 0), (6, 12)]> but was:<[(5, 0)]>`）；新哨兵与压力网也依赖这个条件 |
+| **M1** | `compareAndSet(snapshot, null)` → `set(null)` | **3** | 红集（`4cd0021` 复算，逐条）：`a record arriving while flush is in flight survives to the next flush`（`expected:<[(5, 0), (6, 12)]> but was:<[(5, 0)]>`）、`a flush waiting for the lock reads pending at acquisition time`（同样的期望值）、`no concurrent record is lost by the compare and clear -- statistical stress net`（**920/2000 轮**）。首轮记的"1 条"是那两条用例还不存在时的数 —— 见下方 ⚠️ |
 | **M2** | 删掉整条清空 | **1** | `second flush without a new record…`：`expected:<1> but was:<3>` |
 | **M3** | `record` 改成只保留**首个**值 | **5** | 含 `consecutive records collapse…`（`expected:<3> but was:<1>`）、`pending holds only one book…`（`expected:<[book-b]> but was:<[book-a]>`） |
 | **M4** | `?: return` 改成写一个默认值 | **3** | `flush without any record…`（`expected:<0> but was:<1>`）、`second flush…`（`expected:<1> but was:<3>`） |
@@ -875,10 +896,19 @@ ui-test 链上的 `androidx.compose.ui:ui` 被 exclude 掉之后，同名包由�
 | **M10** | 用 try/catch 吞掉 `dao.upsert` 的异常 | **1** | `flush 必须原样抛出 DAO 的异常，实际：null` |
 | **M11** | 在 `upsert` **之前**就清空 `pending` | **2** | `expected:<[(9, 4)]> but was:<[]>` |
 | **M12** | **改坏脚手架**：`failNextUpsert` 不抛 | **1**，失败在同一条断言上 | 注入器是活的 |
-| **M13** | **CAS → 非原子清空** | **1（唯一）** | 只有统计压力网转红 ⇒ **压力网是 CAS 原子性的唯一守卫**。签名 `final=1 expected=4 writes=1` |
+| **M13** | **CAS → 非原子清空** | **1** | 转红的是统计压力网 ⇒ 它是 `:data` 里唯一守 CAS 原子性的网。签名 `final=1 expected=4 writes=1`。⚠️ **这张网对"只回退原子性"这一项多数运行假绿**（本机 14 次仅 1 次红），别把它的绿当证据——余量表见 §2.8 第 3 条 |
 
 **三处分工，互不重合地覆盖 `flush` 的三处决策**：
 M1 验"要不要判条件"、M2 验"要不要清"、M9 验"快照在哪读"。M13 验"清得原子不原子"。
+
+> ⚠️ **本表的"红集合"数字有过期通道，读法要跟着改。** M1 那格从"1 条"变成"3 条"**不是实现变了，
+> 是测试集变了**：原来的记录写于 `548c2b4`，而 `a flush waiting for the lock…` 与统计压力网分别是
+> `7d36143` / `cc9ecc8` 才加的，那个"恰好只有那一条"从此静默变成假话，**且没有任何机制会让它变红**
+> （`4cd0021` 复算才发现）。同一段注释里还有第二处同形状的：「把 CAS 改回非原子清空则 **8/8 次运行
+> 转红**」——那个比例既对不上原版写法的实测区间（14 次 12 红），也远高于只回退原子性时的实际命中率
+> （14 次 1 红），已改成指向用例 KDoc 的实测区间并注明旧说法不复现。
+> ⇒ **本表的每一格都按"至少这些会红"读**；要写进注释就写红集，**不要写排他量词**。
+> 规则见 `verification-methodology.md` §4「测过，但前提变了」。
 
 **加新用例（压力网）后没有任何既有落点丢失鉴别力** —— 每个变异下原先会红的用例仍然全红。
 压力网在 M1/M3/M4/M7/M9/M11 下也红，这些都是真的丢更新或写错值，属**真红**，
@@ -932,17 +962,36 @@ android(:data): 5 tests, 0 failed
 | --- | --- | --- | --- | --- | --- |
 | Task 9 当时（上面那段输出） | 99 | 0 | 25 | 11 | 135 |
 | 加固轮 `bd45f96` | 101 | 5 | 29 | 11 | 146 |
-| **文档提交时 `40325d2`（末态）** | **104** | **5** | **32** | **11** | **152** |
+| 文档提交时 `40325d2` | 104 | 5 | 32 | 11 | 152 |
+| **`4cd0021`（末态，实测于该提交）** | **106** | **5** | **35** | **11** | **157** |
 
 差额的归属：`de389cd`（`sniff` 三成因分开报错）给 `:app` **+3**（全在 `AppNavigatorTest`）；
-`8aa843f`（认下「第N集」卷标记）给 `:book-core` **+3**。
-`:app` 那 32 条的按类拆分（`AppNavigatorTest` 13 + `ContentHashTest` 4 + `ReaderViewModelTest` 15）
+`8aa843f`（认下「第N集」卷标记）给 `:book-core` **+3**；
+`4cd0021` 给 `:book-core` **+2**（`book-core-contracts.md` §5.7 那两条 `KNOWN LIMITATION`）、
+`:app` **+3**（空白文件哨兵 1 条 + `ReaderViewModelTest` 的两条退化路径，见
+`android-layout-and-reader-ui.md` §3.10），合计 **+5 ⇒ 157 全绿**。
+`:app` 那 35 条的按类拆分（`AppNavigatorTest` 14 + `ContentHashTest` 4 + `ReaderViewModelTest` 17）
 见 `android-layout-and-reader-ui.md` §7.4 的黄框——**那里的 `x/25` 分母也是整个 `:app` 套件**，
 不是标题点名的那两个类。
 
-> ⚠️ **152 是实测于 `40325d2` 的数，本轮后续修复还会再增。** 若你数出来更多，先假设是新增用例，
-> 别当成计数错误；要核实就直接数 `@Test`（`grep -rho "@Test" <module>/src/test | wc -l`），
-> 不要拿这张表当权威。`:data` 的 11 从头到尾没被动过，可以当校准基准。
+> ⚠️ **157 是实测于 `4cd0021` 的数。** 若你数出来更多，先假设是新增用例，别当成计数错误；
+> 要核实就**直接数 `@Test`**，不要拿这张表当权威。`:data` 的 11 从头到尾没被动过，可以当校准基准。
+>
+> **两个计数陷阱（都咬过人，`4cd0021` 这轮各咬一次）：**
+>
+> 1. **`grep -rho "@Test" <module>/src/test | wc -l` 不可靠**——本机 `grep` 是 `ugrep` 的别名，
+>    这个口径至少出过一次与工作树不符、且与 `grep -c` 互相矛盾的计数。**改用
+>    `grep -rnE "^[[:space:]]*@Test" <module>/src/test | wc -l`**（只数注解行，不数注释里提到的
+>    `@Test`）。详见 `verification-methodology.md` §3.9。
+> 2. **`:book-android:test` 会同时跑 debug 与 release 两个变体，各 5 条。** 直接把四个模块的
+>    JUnit XML 加起来会**重复计一遍**：本机 `build/test-results/` 下的实测和是
+>    `106 + 5 + 5 + 11 + 35 = 162`，而真值是 **157**（`:book-android` 只有
+>    `testDebugUnitTest` / `testReleaseUnitTest` 两个目录，`:data` 与 `:app` 只有前者）。
+>    **去重后才是真值。**
+>    ⚠️ **而且这里有一个恶性巧合**：`40325d2` 那一档真值 152、带重复的 XML 和恰好是 **157**
+>    ——正好等于今天的真值。也就是说"157"既可能是**今天的真值**，也可能是**上一档的虚高数**，
+>    两者长得一样。引用任何计数都必须写清"实测于哪个提交、用哪个口径数的"。
+>    这条属于"验证工具撒谎"一族（撒的谎是**计数**），见 `verification-methodology.md` §3.9。
 >
 > 另：`:data` 的 5 条 androidTest 与 `:book-android` 的 androidTest 都**不在**上面这些数里
 > ——这张表只数 JVM 单测。
@@ -986,8 +1035,9 @@ android(:data): 5 tests, 0 failed
    与探针事故无关。
 
 3. **压力网的假绿频率数字不可外推**：实现者本机 14 次 12 红（86%）vs 复审 10/10；
-   "只回退原子性"档实现者未测、只有复审的 2/8。量级随机器核数、负载与探针实现变化。
-   **唯一可外推的是"哪一格是 0"。**
+   "只回退原子性"档实现者**本轮已补测**——本机 **14 次仅 1 次红**（1 轮 / 2000），复审 2/8，
+   两台机器差一个数量级，**结论是这张网对该项多数运行假绿**（§2.8 第 3 条）。
+   量级随机器核数、负载与探针实现变化。**唯一可外推的是"哪一格是 0"。**
 
 4. **`+yield` 两档（V5/V6）的相对大小在复审复现中反了。** 两份数据都保留在 §2.6。
 
@@ -1024,8 +1074,12 @@ android(:data): 5 tests, 0 failed
 - [ ] 在**被变异模块自己的**测试任务上观测（`:data:test`，不是 `:app:test`）
 - [ ] 加 `--rerun-tasks`；不要用 `-x` 排除 `bundleLib*ToJar*` 任务
 - [ ] **比对 jar 的 mtime** —— 不变就是假绿（§4.1）
-- [ ] 压力网那条结果**不能只跑一次**就下结论（86% 命中率，会假绿）
+- [ ] 压力网那条结果**不能只跑一次**就下结论（原版写法 86% 命中率会假绿；
+      **只回退原子性时本机约 7%——多数运行假绿**，见 §2.8 第 3 条）
 - [ ] 读 JUnit XML 前查文件 mtime 是本轮的；脚本带 `--continue`（见 `verification-methodology.md` §3.3/§3.4）
+- [ ] 汇总测试数时**先去重 `:book-android` 的 debug/release 两个变体**，并用
+      `grep -rnE "^[[:space:]]*@Test"` 复核（§7.4 的两个计数陷阱）
+- [ ] 往注释里写变异结果时**写红集、不写"恰好只有一条"**（§7.1 的 ⚠️）
 
 **改构建配置时**
 - [ ] 五条 Compose exclude 一条都没少（缺 `foundation-android` 是模板的原始缺陷）

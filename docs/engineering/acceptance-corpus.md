@@ -67,6 +67,13 @@
 **前三个文件的解码结果逐字节相同**（JVM 解码后 sha256 一致：`d64e0b117233c265`）。
 也就是说 GBK / UTF-8 / UTF-8+BOM 三份是同一部小说的三种落盘形式，**编码这一维是干净的对照实验**。
 
+> ⚠️ **`4cd0021` 之后这份清单少一类样本：只含空白字符的 `.txt`。** 新的
+> `BlankBookFileException`（"这个文件里没有可读的文字…"）是一条**用户可见**的错误文案，
+> 而语料里没有能触发它的文件（上表 8 个文件一个都不是），所以它**在设备上从未被看见过**
+> ——目前只有 `:app` 的 `aWhitespaceOnlyFileIsRejectedInsteadOfOpeningABlankPage` 覆盖。
+> 补的成本极低：`printf '\n\n   \t\n\n' > blank.txt` 推上去即可（预期：书架能列出、点开报那句话、
+> **不进阅读页**）。判据与类名见 `book-core-contracts.md` §5.1。
+
 ### `novel-gbk.txt` 的正文规模（主力验收样本）
 
 - 结构：`楔子 风起于微末` + `第一章`…`第六十章` + `第两百三十五章 归途` + `后记 关于秋山镇` = **63 个标题**
@@ -280,8 +287,19 @@
 > 主力样本里没有卷标记），但**不能**再说"两套独立实现覆盖了全部已知边界"。
 > 端口本身只存在于 scratchpad（见本文开头那条可复现性缺口），所以这条缺口**只能在重建端口时补**：
 > 重建时请把卷标记那条模式与 `MAX_VOLUME_HEADING_LENGTH` 一并写进去，自测数会从 44 上去。
-> （`:book-core` 之外还有第四条 `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and
-> JPEG for text`，那条属于 `looksLikeText`，由 `renamed.jpg.txt` 在 §2.5 覆盖，不在这 44 条里。）
+>
+> **不在这 44 条里的 `KNOWN LIMITATION`（逐条列出，别再用"全部"这个词）：**
+>
+> | 用例 | 属于 | 语料覆盖 |
+> | --- | --- | --- |
+> | `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading` | `ChapterSplitter`（`8aa843f` 加） | 主力样本里没有卷标记，端口也没有这条模式 |
+> | `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and JPEG for text` | `looksLikeText` | `renamed.jpg.txt`，§2.5 |
+> | `KNOWN LIMITATION - sniff rejects BOM-marked UTF-32 that the detector decodes fine` | `sniff` ↔ `CharsetDetector` 不对齐（`4cd0021` 加） | **语料里没有 UTF-32 样本**；细节见 `book-core-contracts.md` §7.1 / §5.7 |
+> | `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book` | `looksLikeText` 的 `units == 0` + 解码链（`4cd0021` 加） | **语料里没有裸 BOM 样本**；同上 |
+>
+> 后两条也提示了一处**语料缺口**：`novel-utf8-bom.txt` 覆盖的是"带 BOM 且有正文"，
+> 而"只有 BOM"与"UTF-32"这两种输入在本语料里**没有对应文件**，
+> 它们目前只由 `:book-core` 的单测覆盖，设备侧从未走过。要不要补进语料留给 M2 的导入通道决定。
 
 ```
 $ python3 tools/selftest_port.py

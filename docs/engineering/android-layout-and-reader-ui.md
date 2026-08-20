@@ -545,7 +545,7 @@ composable 里各写一份 dp 常量，就是同一个数被算两次。
    它在 `AppNavigator.open` 里、`parse` 之前跑。
    （Task 6 就发生过 `sniff` 单方面撤销 `CharsetDetector` 编码支持的事故，形状同源。）
 
-### 3.9 `AppNavigator`：导航层三条 UI 相关的契约
+### 3.9 `AppNavigator`：导航层四条 UI 相关的契约
 
 （落盘时序与仓库内部机制归持久化文档，这里只记导航/UI 侧的判断依据。）
 
@@ -564,15 +564,69 @@ composable 里各写一份 dp 常量，就是同一个数被算两次。
    改成三态返回，动 `book-core` 公开契约，不值），故用哨兵
    `the sniff gate cannot tell these three apart - hence open classifies first` 钉成可执行文档。
    **谁将来给 `sniff` 加第四个"非内容"拒收原因，请同时在那条用例里补一行、在这里补一个分支。**
+4. **⚠️ `open` 失败会丢掉当前已打开的那本书（今天无害，M2 会变成回归）。**
+   第 ② 步之前就已经把状态设成了 `AppState(opening = …)`，所以失败时落到的是 `AppState(error = …)`、
+   `reader == null`——用户不是"留在刚才那本书上"，而是被送回书架。**今天走不到**：`open` 的唯一调用点
+   在 `AppRoot` 的 `state.reader == null` 分支里，进来时 `reader` 本来就是 null。
+   **但 M2 一加"阅读中直接跳到另一本"，它立刻变成一条真实的回归**——那正是 `open` 第 ① 步那次
+   预 flush 预留的场景（`persistence-and-build.md` §3.2 的硬性调用规则），两处前瞻性注释必须一起读。
+   **`4cd0021` 只把它记进 KDoc、不改**：`AppState` 的三个字段互斥，表达不了"停在阅读页上同时显示
+   一条打开失败"，所以"保住旧书"要先动状态形状。谁将来加那个入口，请同时决定失败语义
+   （保住 `reader`，还是明确接受退回书架）。**哨兵状态：无**（这是一条设计论证 + 前瞻记录）。
 
 > **交叉参照**：`book-core-contracts.md` §5.1 曾把"`false` ⇒ 单一 `UnsupportedBookFormatException`"
 > 写成硬性调用方契约——那正是 `de389cd` 修掉的 bug 的原样。**已更正**，两处现在说同一件事。
 > 若你在别处（旧报告、旧 commit message）看到"直接抛 `UnsupportedBookFormatException`"的措辞，
 > 以本节与 §5.1 为准。
 >
-> 另注：错误分类还有**第二个投放点**在 `parse` **之后**——"非零字节但只含空白"的文件 `sniff` 会
-> 放行，却解成 0 块、开成一张无解释的白页；那一类的判据是 `blocks.isEmpty()`，不在 `sniff` 侧。
-> 该分支正在增补，本文不预先写死类名。
+> 另注：错误分类还有**第二个投放点**在 `parse` **之后**（`4cd0021` 落地）——"非零字节但只含空白"
+> 的文件 `sniff` 会放行，却解成 0 块、开成一张无解释的白页；那一类的判据是
+> `if (book.blocks.isEmpty()) throw BlankBookFileException(file.name)`，**不在 `sniff` 侧**。
+> 于是上面第 ① 条的顺序变成**四件事**：`sniff` → `parse` → **空内容判据** → `bookIdOf`。
+> 判据夹在 `parse` 与 `bookIdOf` 之间是有意的：这样它顺带继承"被拒收的文件不白算一次全量
+> SHA-256"这条性质，哨兵因此能多断一条 `hashedFiles` 为空。类名、文案、以及"为什么不复用
+> `EmptyBookFileException`"见 `book-core-contracts.md` §5.1 的两投放点表。
+
+### 3.10 两条"内容退化"路径（`4cd0021`）：0 块的书，与全书都排不出内容
+
+这两条形状相同、层次不同：一条在**导航层**被拦下，一条在**状态机**里必须活着走完。
+
+**(a) 0 块的书不再进阅读页。** `TxtParser.splitParagraphs` 滤掉空白段落，于是只含空白字符的 `.txt`
+（例如 `"\n\n   \t\n\n"`，8 字节）解出来是一本 **0 块 0 章**的书，此前一路开进阅读页：白页、
+chrome 显示 `0/0 · 0%`、点击无反应、**没有任何解释**。判据与类名见 §3.9 的另注。
+
+- 哨兵 **`aWhitespaceOnlyFileIsRejectedInsteadOfOpeningABlankPage`**（走 `realParserNavigator`
+  + `tmp.newFile`）。它**先断言夹具前提**——`blank.length() > 0`、`TxtParser().sniff(blank) == true`
+  ——也就是把"这个洞本身"写进用例：不是"空文件那道闸漏了"，而是**两个各自正确的判据合起来留了空隙**。
+  这个写法值得抄：夹具前提一旦失效（比如将来 `sniff` 改得会拒收空白文件），用例会在**前提断言**上红，
+  而不是在结论上静默变成一条重复的空文件用例。
+- 变异对照：删掉 `open` 里 `if (book.blocks.isEmpty()) throw BlankBookFileException(file.name)`
+  那一行 ⇒ **红 1 条**，消息 `只含空白的文件不得进入阅读页 expected null, but was:<OpenBook@…>`。
+- 另一条 **`aBookWithNoBlocksProducesNoPageAndRecordsNothing`** 把 0 块书在 `ReaderViewModel` 里的
+  退化行为钉成文档（`page = null`、翻页无动作、**不 record**）。它守的是"闸门在导航层，状态机的兜底
+  不能因此腐烂"——那几个分支此前**完全没有"`blocks` 为空"这条进入方式的覆盖**（只有"章内没有可排
+  文本"那条）。
+
+**(b) 全书都排不出内容时，`relayout` 仍然要提交它解析到的那一章。** 空章的处理是"先往后找、找不到
+再往前找"；两个方向都失败时早先是裸 `return`，于是 `chapterIndex` 与 `pages` 停在上一次的值上，而
+`anchor` 已经指向新的 `idx` ——一份"上一章的页列表 + 这一章的锚点"的**错配**状态。
+现在改成在该路径上提交 `chapterIndex = idx; pages = fresh; publish()`。
+
+- 哨兵 **`aBookWhereNoChapterCanBeLaidOutStillCommitsTheChapterItResolvedTo`**；变异（换回裸 `return`）
+  ⇒ **红 1 条**：`章号必须跟上本次解析到的那一章 expected:<[第二章]> but was:<[]>`。
+- ⚠️ **真实症状比审查者描述的轻，结论不变。** 审查者说"下一次 `nextPage()` 会索引那个陈旧列表"，
+  **实现者实测更正**：`isDegenerate` 已包含 `pages.isEmpty()`、`currentPageIndex` 对空列表返回 null，
+  所以**不会越界崩溃**；而且"两个方向都失败"蕴含**全书没有一个可排文本的块**，因此 M1 里那份
+  "上一章的页列表"只可能是**空列表**。**真实症状是"章号/百分比不更新、`publish` 从未发生"
+  （UI 停在初始空状态）**——错配是真的，危害小于"索引陈旧列表"。**结论（该修）不变。**
+  ⚠️ **`ReaderViewModel` 里那段注释目前还写着审查者的强版本**（"下一次 `nextPage` 会拿它去索引那个
+  陈旧列表"）——本轮只动 `docs/`，没改源码。**以本节为准**；谁下次动那段代码，请把注释一并收口
+  （这正是 `verification-methodology.md` §4 那条"注释里的因果断言"规则的适用场景：
+  结论对、给出的机制过强）。
+- **M1 不可达**（非空的书没有空章，见 (a) 的成因），M2 的 EPUB 会重新打开这个场景。
+  保留它的理由与当初保留 `coerceAtLeast(0)` 同构：不可达不等于可以写错。
+  提交是安全的：`fresh` 退化 ⇒ `currentPageIndex` 返回 null ⇒ `publish` 走"不归一化也不 record、
+  只把 page 置空、章名与百分比按 `anchor` 更新"那一支。
 
 ---
 
@@ -743,9 +797,10 @@ helper 的独立哨兵只有 `blankLineParagraphSpacingEqualsMeasuredLineHeight`
 > 别把它当成"矩阵外的 15 条"另算一遍。
 >
 > 同一口径下的时间轴（实测）：`bd45f96` = 10 + 4 + 15 = **29**；
-> `40325d2`（末态）= 13 + 4 + 15 = **32**。增量全在 `AppNavigatorTest`
-> （`de389cd` 的 `sniff` 三成因分类 +3）。本轮修复后还会增，见
-> `persistence-and-build.md` §7.4 的计数表。
+> `40325d2` = 13 + 4 + 15 = **32**；**`4cd0021`（末态）= 14 + 4 + 17 = 35**
+> （`AppNavigatorTest` +1 = 空白文件哨兵，`ReaderViewModelTest` +2 = §3.10 那两条）。
+> 增量到 `40325d2` 为止全在 `AppNavigatorTest`（`de389cd` 的 `sniff` 三成因分类 +3）。
+> 完整四模块计数表见 `persistence-and-build.md` §7.4。
 
 | # | 变异 | 红集合 | 失败消息（首行） |
 | --- | --- | --- | --- |
