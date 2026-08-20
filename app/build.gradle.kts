@@ -55,7 +55,19 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
+    // ReaderViewModel 的 state 是 StateFlow、flush 是 suspend，所以直接用 coroutines。
+    // 虽然 spatial-ui 的传递依赖里已经有它，仍显式声明：传递依赖的版本随 SDK 升级漂移，
+    // 不该由它决定我们直接用的 API（与 :data 里同样的处理）。
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
     testImplementation(libs.junit)
+    // ReaderViewModel 的状态机是纯逻辑（翻页边界、跨章、锚点定位、重排后保位），
+    // 用假断行器 + 假 DAO 就能在纯 JVM 下确定性地测。
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    // 假 DAO 要实现 :data 的 ProgressDao（@Dao/@Insert/@Query 注解在接口上）并构造
+    // ProgressEntity（@Entity）。:data 把 room-runtime 声明为 implementation，不传递到这里，
+    // 所以测试类路径要自己拿一份，否则编译时解析不到那些注解类型。
+    testImplementation("androidx.room:room-runtime:2.6.1")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling.preview)
