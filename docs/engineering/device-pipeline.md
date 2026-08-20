@@ -85,6 +85,7 @@ pico-cli app info -d emulator-5554 tech.illusion.inkspace --format json
 pico-cli app stop -d emulator-5554 tech.illusion.inkspace
 
 # ---- 推送文件（远端目录以 / 结尾即可，自动用同名文件）----
+# ⚠️ 推送**前**必须先 install **并且 start 过一次**，见下面「推书顺序」那一小节。
 pico-cli files push -d emulator-5554 ./book.txt /sdcard/Android/data/tech.illusion.inkspace/files/
 
 # ---- 校验落位 ----
@@ -121,6 +122,39 @@ PID=$(pico-cli app info -d emulator-5554 tech.illusion.inkspace --format json | 
 pico-cli log -d emulator-5554 --pid "$PID" -n 0
 ```
 
+### ★ 推书顺序：两条会让 `files push` 静默失败 / 让语料整批消失的坑
+
+**(a) `app install` 只建到 `/sdcard/Android/data/<pkg>/`，`files/` 那一层要应用自己跑过一次才有。**
+目录不存在时 `files push` 的输出是 `1 file pushed…` **紧跟一行** `Push failed`——前半句会让人以为
+成功了。所以顺序必须是：
+
+```bash
+pico-cli app install -d emulator-5554 <apk>
+pico-cli app start   -d emulator-5554 tech.illusion.inkspace   # ← 这一步不能省，它才建出 files/
+pico-cli files push  -d emulator-5554 <本地文件> /sdcard/Android/data/tech.illusion.inkspace/files/
+pico-cli files ls    -d emulator-5554 /sdcard/Android/data/tech.illusion.inkspace/files/
+```
+
+**(b) Gradle 的 `connectedAndroidTest` 收尾会卸载被测 APK，连带删掉整个
+`/sdcard/Android/data/<pkg>/files/` 目录。** Task 12 因此**一次丢掉全部 10 个语料文件**，而且当时
+没有任何报错——下一轮取数直接读到空目录。
+
+要在设备上**反复**取数，就不要走 `connectedAndroidTest`，改用 `am instrument` 直接驱动已经装好的
+test APK：
+
+```bash
+# 装一次（两个 APK 都要）
+pico-cli app install -d emulator-5554 app/build/outputs/apk/debug/app-debug.apk
+pico-cli app install -d emulator-5554 app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+# 之后每轮只跑这一条，APK 不动、语料不动
+pico-cli shell -d emulator-5554 "am instrument -w -r \
+  -e class tech.illusion.inkspace.CorpusOnDeviceTest \
+  tech.illusion.inkspace.test/androidx.test.runner.AndroidJUnitRunner"
+```
+
+反过来说：**只在最后一次、或不依赖设备侧语料时才用 `connectedAndroidTest`。** 它适合跑提交进
+仓库的测试套（那些用 `cacheDir` / `TemporaryFolder` 自建夹具，不碰 `files/`），不适合当取数工具。
+
 ### 端到端管线实测结果（预检时的基线）
 
 | 步骤 | 结果 |
@@ -154,6 +188,10 @@ drwxrws--- u0_a223  ext_data_rw  /sdcard/Android/data/tech.illusion.inkspace/fil
 ```
 
 应用 uid = `u0_a223` (10223)。推送进来的文件属主是 `shell` 而非应用，但 mode 为 `666`，应用可读。
+
+> **uid 会随重装漂移，别把它当常量。** Task 12 实测同一台 emulator-5554 上属主已经是
+> `u0_a227`（不是这里记的 `u0_a223`）。漂移无害——判据是"mode 666、应用读得到"，不是"uid 等于
+> 某个数"。留着这条注记是为了下次看到不一样的 uid 时不要误判成环境坏了。
 
 ---
 
@@ -318,9 +356,30 @@ SDK 的 `foundation/material/BackgroundMaterial.kt` 在 `placeWithLayer` 中设
 
 ---
 
-## 7. 两个待验的 instrumented 哨兵（M1 遗留，未做）
+## 7. 两个待验的 instrumented 哨兵 —— **已做（Task 12），第 3 条被否证**
 
-`createComposeRule()` 已在 PICO 模拟器上跑通，边际成本低。以下两条是 Task 11 明确留给设备验收轮的：
+`createComposeRule()` 已在 PICO 模拟器上跑通，边际成本低。以下两条是 Task 11 明确留给设备验收轮的，
+**Task 12 已实现并提交为 `AppRootWiringInstrumentedTest`（5 条，设备上全绿）**。逐条结论：
+
+| 原计划 | 结果 | 变异对照（设备实测） |
+|---|---|---|
+| (a) 定时落盘的 `runCatching` | ✅ 成为 `theFlushTimerSurvivesOneTransientDatabaseFailure` | 删 `AppRoot` 那句 `runCatching` ⇒ **恰好 1 条红**，`IllegalStateException: transient database failure (test)`，栈经 `ProgressRepository.flush` → `ReaderViewModel.flush` → `AppRoot` 的 `LaunchedEffect`（证明整个协程死掉） |
+| (b) 1. 分支接对 | ✅ `shelfAndReaderBranchesAreWiredToNavigatorState` | 与下一条合计 **3 条红**，均 `ComposeTimeoutException: Condition still not satisfied` |
+| (b) 2. "‹ 书架"调 `navigator.back()` | ✅ `theBackPillCallsNavigatorBackRatherThanLocalState` | 同上 |
+| (b) 3. `flushScope` 取自哪一层 | ❌ **否证** | 把 `rememberCoroutineScope()` 挪进阅读器分支 ⇒ **五条全绿，未红**。为此把假 DAO 改成写入前真挂起（`delay(50)`）再试，**仍全绿** |
+
+**第 3 条的结论是"instrumented 侧也做不出来"**，正是原文要求的"试不出来就如实记为仍无哨兵"。
+机理：`ReaderScreen` 用 `CoroutineStart.UNDISPATCHED` 启动那次落盘 —— DAO 一路不挂起时整个 `flush`
+在 `onDispose` 内**同步跑完**，作用域是否已取消根本观测不到；让它真挂起一次也不行，挂起点之后的
+恢复跑在作用域取消生效之前。⇒ **Task 11 判定的"`flushScope` 位置无可执行断言"仍然成立。**
+那条测试因此改名为 `leavingTheReaderPersistsThePendingAnchor`（它真正守的是"离开阅读器确实落盘"），
+否证过程写进了它的 KDoc。谁要再试，请先让它在那个变异下变红，再改名字。
+
+另外 Task 12 顺带补了第 5 条 `leavingAndReopeningABookKeepsItsPosition`：M1 验收准则 6 的设备哨兵，
+走真实 `TxtParser` + 真实 `ProgressRepository` + 真实书架点击，跑完"打开 A → 翻页 → 回书架 →
+打开 B → 回书架 → 再打开 A"整条回路。此前这条回路只有 JVM 哨兵。
+
+以下保留原计划的描述，作为"当时怎么设计的"记录：
 
 ### (a) 定时落盘的 `runCatching` 哨兵（约 15 行）—— 目前唯一"静默且可测"的缺口
 

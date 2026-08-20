@@ -159,7 +159,7 @@
 > ⚠️ **这一格的期望在 M1 期间被改过两次，务必看清现在处在哪个阶段。**
 >
 > **蒸馏时的状态（语料复算给出的）**：M1 实际路径**不经过 `sniff`** ——
-> `DevShelfScreen.kt:56` 按扩展名筛 `.txt` 后直接 `parse`，`AppNavigator.open` 里只有 `parse` **抛异常**
+> `DevShelfScreen` 的目录扫描按扩展名筛 `.txt` 后直接 `parse`，`AppNavigator.open` 里只有 `parse` **抛异常**
 > 才写 `AppState.error`；而 `parse` 对这些字节**不会抛**。
 > ⇒ 当时的预期屏幕行为是「**打开成功、显示一页乱码/空白，不报错、不崩溃**，
 > **不会**出现『无法打开《broken.bin》：…』」。
@@ -255,8 +255,8 @@
 | BOM 由 `parse` 的 `removePrefix("﻿")` 剥 | `TxtParser.parse` 内联注释（"removePrefix 是承重的"） |
 | 有空行→空行模式，判据是"空行模式段数 > 1" | `TxtParser.splitParagraphs` KDoc |
 | `\r\n`/`\r` 归一成 `\n` | 同上，`normalized` 那两行 |
-| 段落两端 `trim` 用 Java `Character.isWhitespace` 口径 | Kotlin `String.trim()` 语义；`inkport.JAVA_WS` 显式列出（排除 U+00A0/2007/202F） |
-| 空行分隔正则 `\n\s*\n` 中 `\s` 是 **ASCII 口径** | Java 正则默认非 Unicode；`inkport.BLANK_LINE_RE` 显式展开 |
+| 段落两端 `trim` 的口径 | Kotlin `String.trim()` 语义。**`inkport.JAVA_WS` 这一行的括号写错了**，见下方 §4.4 |
+| 空行分隔的字符类 | **不再是 `\s`。** 该写法是平台相关的，已改成显式码位集合，见下方 §4.4 |
 | 判定与标题都取**首行** | `ChapterSplitter.firstLineOf` KDoc（含"trim 是承重的"） |
 | 三道守卫顺序：判空/长度 → 句末 → 正则 | `ChapterSplitter.isHeading` KDoc「顺序约束（改动前必读）」 |
 | `MAX_HEADING_LENGTH = 30`、`SENTENCE_END_CHARS = 。；;` | 同文件常量与其 KDoc |
@@ -271,7 +271,7 @@
 | 报错文案与 `humanSize` 的 MB 分档 | `BookParser.kt` `bookTooLargeMessage` / `humanSize` |
 | 前缀"无法打开《书名》："、书名重复是期望 | `AppNavigator.openFailureMessage` KDoc |
 | 只有 `parse` 抛才显示错误 | `AppNavigator.open` 的 `runCatching { bookIdOf(file) to parser.parse(file) }`（H-3 之前） |
-| 书架按扩展名筛 `.txt`、不走 `sniff` | `DevShelfScreen.kt:55-56`（H-3 之前） |
+| 书架按扩展名筛 `.txt`、不走 `sniff` | `DevShelfScreen` 的目录扫描（那句 `extension.equals("txt", ignoreCase = true)`）——**H-3 之前**；行号引用已删，原写的 `:55-56` 现在指向的是函数签名 |
 
 ### 4.1 ★ 复算工具本身怎么被验证的 —— 44/44
 
@@ -325,16 +325,68 @@ port self-test: 44 checks, 0 failures
 这就是章数能被精确预言的原因，也是这组语料比"随便找一本小说"更适合做验收基线的地方。
 `build_corpus.py` 内置两道硬断言：正文 ≥ 20 万字；`novel-gbk.txt` 全部字符可 GBK 编码。
 
+### 4.4 ★ 撤回：`\s` **不是** ASCII 口径 —— 那是一处平台分歧，不是一条复算依据
+
+上面那张表原先有一行写着「空行分隔正则 `\n\s*\n` 中 `\s` 是 **ASCII 口径**（Java 正则默认非
+Unicode）」。**那句话对 JVM 与 Python 端口成立，对生产平台不成立，作为"复算依据"已撤回。**
+
+`\s` 在两个平台上是两套语义：JDK 的 `java.util.regex` 里它恒等于 `[ \t\n\x0B\f\r]`；Android 的
+正则由 ICU 承担，`\s` 展开成 `[\t\n\x0B\f\r\x{85}\p{Z}]`，**U+3000 全角空格在设备上算空白**。
+
+Task 12 在同一个 HEAD、同一份真实中文网文语料（`real1`，5,934,305 字节 GBK；不在本语料目录里，
+见文首那条可复现性缺口）上双平台取数：
+
+| 平台 | block 数 | totalChars | 章数 |
+|---|---|---|---|
+| JVM 21.0.8 | 39,466 | 2,850,296 | 414 |
+| Android（emulator-5554，SDK 36） | **39,467** | **2,850,292** | 414 |
+
+差异只在**章节列表下标 353**（1-based 第 354 条）一处：107 → 108 块，其余 413 章逐项相同。
+JVM 上的一个 45 字块在设备上裂成 17 + 24，差的 4 个字符正好闭合。**该块第 17–20 位是
+LF、U+3000、U+3000、LF——一行只有两个全角空格。** 设备把它当空行，JVM 不当。做过两次独立复现
+（Gradle 与 `am instrument` 各一次）。
+
+> ⚠️ 派发里把它写作"第 353 章"。**353 是 0-based 下标**；按 1-based 数是第 354 条。两个数指的
+> 是同一章，别在核对时错开一格。
+
+后果不止"少一块"：`Anchor` 按 `blockIndex` 存，所以**块索引是平台相关的**，于是 `:book-core` 里
+所有断言段数/块索引的 JVM 单测**对设备行为不是权威的**。
+
+**已修（`54bca03`）。** 裁决是把 `\s` 换成显式码位集合并**对齐到设备当时的行为**：中文网文里
+"一行只有全角空格"就是视觉空行，把它当段落分隔更正确，且设备行为零变化、已存进度不失效。
+修完后 **两平台一致，期望值统一为 39,467 块 / 414 章 / 2,850,292 字**（JVM 侧实测确认）。
+收了哪些码位、故意不收哪些（尤其三个不换行空格 U+00A0/U+2007/U+202F）、为什么，逐条写在
+`book-core` 的 `REGEX_WHITESPACE_CODE_POINTS` 的 KDoc 里。守它的是一对**同输入同期望**的双平台
+哨兵（`PlatformWhitespaceContractTest` / `PlatformWhitespaceInstrumentedTest`，共用
+`book-core/src/crossPlatformTest` 下的同一份向量）。
+
+**同类风险已扫查完**（全仓库只有 6 处正则，2 处在 `settings.gradle.kts`）：`ChapterSplitter` 的
+`SUFFIX_DELIMITERS` 含 `\s`、英文标题模式含 `\s` 与 `\d`，两处一并修好。`\d` 在设备上等于
+`\p{Nd}`（实测命中全角数字 U+FF11 与阿拉伯-印度数字），这里刻意只收 ASCII。`\w`/`\b` 同样分歧
+（设备上汉字算词字符），但本仓库没有用到。
+
+**另一处也要更正：`inkport.JAVA_WS` 那个括号。** 表里原写「`inkport.JAVA_WS` 显式列出（排除
+U+00A0/2007/202F）」。Kotlin 的 `Char.isWhitespace()` 实现是
+`Character.isWhitespace(c) || Character.isSpaceChar(c)`——**有第二项**，所以那三个不换行空格在
+`trim()` 眼里**是**空白，会被剥掉；端口按 `Character.isWhitespace` 单项建的 `JAVA_WS` 排除了
+它们，是**错的**。影响有界：`real1` 与本语料里那三个码位出现 0 次（`real1` 的空白码位普查只有
+U+0009 一次、U+000A、U+0020、U+3000 四种），所以 §2 的预期值不受影响。重建端口时请一并修。
+
+**`trim()` 这条路径本身实测两平台一致**：24 个候选码位的 `Char.isWhitespace()` 与 `trim()` 结果
+在 JVM 21.0.8 与 emulator-5554 上逐个相同。这是实测结论，不是"同源所以应该一致"的推断——
+双平台哨兵里那条 `trimSemanticsAgreeWithTheSharedVectors` 就是它。
+
 ---
 
 ## 5. 静态不可判定：只能在设备上定的项
 
 | 项 | 为什么定不了 | 建议怎么定 |
 |---|---|---|
-| Android 上 `Charset.forName("GB18030")` 是否可用 | 是在 JDK 21 上验证的。Android 的 charset 注册表由 ICU 提供，**预期可用**，但**没有设备证据**。若不可用，`detect` 会 `runCatching` 回落 UTF-8，**GBK 书整本乱码** | 打开 `novel-gbk.txt` 看第一屏是否乱码；对照 `novel-utf8.txt` 应逐字相同 |
+| ~~Android 上 `Charset.forName("GB18030")` 是否可用~~ **已判定（Task 12，设备实测）：可用。** | 曾经"没有设备证据"。现在有了：`novel-gbk.txt` 在 emulator-5554 上解出 **0 个 U+FFFD**，与 `novel-utf8.txt` 逐字相同 | 已完成，不必再验；这一行留着是为了记住它曾经是"静态不可判定" |
 | `broken.bin.txt` / `renamed.jpg.txt` 的**精确**块数与字符数 | 依赖 Android UTF-8 解码器对非法序列发多少个 U+FFFD（"maximal subpart"策略的实现细节）。**章数（4 / 1）与"能打开不崩溃"这两条结论是稳的**；608 / 6 块与 65,536 / 65,496 字符不保证 | 只核对章数与不崩溃，块数当参考 |
-| 翻页流畅度、`renamed.jpg.txt` 那个 51,178 字符单块的排版耗时 | 纯性能，与解析规则无关 | 主观 + `pico-cli log` 看有无 ANR |
-| `oversize.txt` 从点击到报错的延迟 | SHA-256 读 33 MiB 的实际 I/O 速度（且 H-4 后哈希已移到守卫之后） | 记录秒数；只要不 ANR、消息最终出现即通过 |
+| ↑ **Task 12 实测：预测确实不符，而这一行早已声明"不保证"，所以不是回归。** `renamed.jpg` 的 maxBlockChars 实测 **51,216**（文档预测 51,178）、U+FFFD **28,396**；**章数 1 ✓**。`broken.bin.txt` 在 H-3 之后已被拒（`sniff=false` → `UnsupportedBookFormatException`），所以它那一列现在不可达 | 保持这个 framing：这一行的判据是"章数 + 不崩溃"，块数与字符数**从来不是**验收项 | — |
+| 翻页流畅度、`renamed.jpg.txt` 那个单块（预测 51,178 字符，**实测 51,216**）的排版耗时 | 纯性能，与解析规则无关 | 主观 + `pico-cli log` 看有无 ANR |
+| `oversize.txt` 从点击到报错的延迟 | SHA-256 读 33 MiB 的实际 I/O 速度（且 H-4 后哈希已移到守卫之后） | **Task 12 实测：1 ms。** 即 H-4"哈希移到守卫之后"没有被改回去——若哈希仍在守卫之前，这里必然是秒级 |
 | 退出重进的位置恢复（M1 核心项） | 与语料无关，取决于 `ProgressRepository` / `Anchor` | 单独验 |
 | `novel-inline-newline.txt` 里 62 个含内部 `\n` 的块怎么渲染 | Task 6 已知边界：块内 `\n` 计入 `text.length`、**占一个锚点字符位**。排版层如何呈现它未在 KDoc 中约定 | 看标题与正文首行是否挤在一行/是否多出空隙；无论如何**不应**影响目录与百分比单调性 |
 | 翻页热区能否点到 | `pico-cli shell input tap` 对空间容器**一个事件都送不到** | 只能人工点，或加临时钩子。见 `device-pipeline.md` §5 |
@@ -343,40 +395,132 @@ port self-test: 44 checks, 0 failures
 
 ## 6. 推书与核对步骤
 
-推书命令（**每条都要带 `-d emulator-5554`**，理由见 `device-pipeline.md` §1.2；
-`files push` 必须在 `app install` 之后，见 §3.4(b)）：
+### 6.0 ★ 为什么这一节被重写过：原来的核对表**没法执行**
+
+原先的核对顺序写的是「`novel-gbk` —— 不乱码 + **63 章** + 首条 `楔子 风起于微末` + 倒数第二条
+`第两百三十五章 归途`」这种形状。**M1 没有目录页 UI，章数与章节标题在屏幕上根本看不到。**
+Task 12 实测确认屏幕上只有：
+
+| 位置 | 屏幕上真的能看到 | 看不到 |
+|---|---|---|
+| 书架 | **文件名**（`nameWithoutExtension`），以及打开失败时的错误文案 | 章数、书名元数据、封面 |
+| 阅读页 chrome | `chapterTitle`（**当前**章的标题）、`p/总 · x%` | 章列表、章数、任意"第 N 条标题" |
+
+也就是说"63 章"、"首条标题"、"倒数第二条标题"这三样**不是**人眼可核对项。照原文执行只会得到
+一个无法证伪的"看起来对"。
+
+**改法：把结构性数字交给设备侧 instrumented 测量，把屏幕上真能看见的东西留给人眼。**
+两半都要，缺一半就退回不可证伪。
+
+### 6.1 推书（顺序是承重的）
+
+> 注：下面的循环里多了一个 **`blank.txt`**（8 字节，只有空格与换行）。它是 `4cd0021` 引入
+> `BlankBookFileException` 之后补的**第 9 个**文件，本文别处说的"8 个文件"指的是原始那一批，
+> 数不上它。它的判据在 §6.3 第 8 行。
 
 ```bash
 CORPUS=<语料目录>
-DEST=/sdcard/Android/data/tech.illusion.inkspace/files/
+PKG=tech.illusion.inkspace
+DEST=/sdcard/Android/data/$PKG/files/
 
-# 先只推 3 本好书，确认主链路
+# ① 先装 APK。**必须在 push 之前**，见 device-pipeline.md §3.4(b)。
+pico-cli app install -d emulator-5554 app/build/outputs/apk/debug/app-debug.apk
+
+# ② 再**启动一次**应用。app install 只建出 /sdcard/Android/data/$PKG/，
+#    files/ 要应用自己跑过一次才有；否则 push 会报 "1 file pushed… Push failed"。
+pico-cli app start -d emulator-5554 $PKG
+
+# ③ 然后才推。先只推 3 本好书，确认主链路
 for f in novel-gbk.txt novel-utf8.txt novel-utf8-bom.txt; do
   pico-cli files push -d emulator-5554 "$CORPUS/$f" "$DEST"
 done
 # 再推边界样本
-for f in novel-inline-newline.txt novel-with-toc.txt broken.bin.txt renamed.jpg.txt; do
+for f in novel-inline-newline.txt novel-with-toc.txt broken.bin.txt renamed.jpg.txt blank.txt; do
   pico-cli files push -d emulator-5554 "$CORPUS/$f" "$DEST"
 done
 # 最后推大文件（33MB，push 本身要点时间）
 pico-cli files push -d emulator-5554 "$CORPUS/oversize.txt" "$DEST"
+
+# ④ 校验落位（**每次取数前都做一遍**，理由见下面那条警告）
+pico-cli files ls -d emulator-5554 "$DEST"
 ```
 
-书架上显示的是 `nameWithoutExtension`，所以会看到（按名称排序）：
-`broken.bin` / `novel-gbk` / `novel-inline-newline` / `novel-utf8` / `novel-utf8-bom` /
-`novel-with-toc` / `oversize` / `renamed.jpg`。
+> ⚠️ **`connectedAndroidTest` 收尾会卸载 APK，连带删掉整个 `$DEST` 目录。** Task 12 因此丢过
+> 一次全部 10 个文件。要在设备上**反复**取数，就不要走 Gradle 的 `connectedAndroidTest`，改用
+> `am instrument` 直接驱动已装好的 test APK。完整命令见 `device-pipeline.md` §2。
 
-核对顺序：
+### 6.2 结构性数字：设备侧 instrumented 测量（不是人眼核对）
 
-1. `novel-gbk` —— 不乱码 + **63 章** + 首条 `楔子 风起于微末` + 倒数第二条 `第两百三十五章 归途`
-2. `novel-utf8` —— 与上一步**逐字相同**（编码探测对照）
-3. `novel-utf8-bom` —— **只看首条标题**是不是 `楔子 风起于微末`（数条数没用，见 §2.1 注）
-4. `novel-inline-newline` —— **62 章，不是 10 条 `第 N 节`**（Critical-2 护栏）
-5. `novel-with-toc` —— **117 章**、前 59 条跳到目录页、**但书能读完**
-6. `broken.bin` —— H-3 之后应被拒；H-3 之前是"打开成乱码、不崩溃"（见 §2.4 的双阶段说明）
-7. `renamed.jpg` —— 乱码段落、不崩溃（**这条 JPEG 漏过是已知边界，不是缺陷**）
-8. `oversize` —— **逐字核对 §2.6 那句中文**，之后书架仍可用
-9. 回到 `novel-gbk` 翻到尾、退出重进验位置
+`novel-*` 的块数 / 章数 / 首末标题这些，用一条**临时** instrumented 测试对着 `$DEST` 里的真实
+文件跑真实 `TxtParser`，把结果 `println` 出来再从 logcat 取。形状（Task 12 用过的那条）：
+
+```kotlin
+@RunWith(AndroidJUnit4::class)
+class CorpusOnDeviceTest {
+    @Test fun measure() {
+        val dir = File("/sdcard/Android/data/tech.illusion.inkspace/files")
+        for (f in dir.listFiles()!!.sortedBy { it.name }) {
+            val r = runCatching { TxtParser().parse(f) }
+            println("CORPUS ${f.name} " + r.fold(
+                { "blocks=${it.blocks.size} chapters=${it.chapters.size}" +
+                  " first=${it.chapters.first().title}" +
+                  " maxBlockChars=${it.blocks.maxOf { b -> b.text.length }}" +
+                  " fffd=${it.blocks.sumOf { b -> b.text.count { c -> c == '\uFFFD' } }}" },
+                { "threw=${it::class.simpleName}: ${it.message}" }))
+        }
+    }
+}
+```
+
+驱动与取数（**不要**用 `connectedAndroidTest`，见上面那条警告）：
+
+```bash
+pico-cli shell -d emulator-5554 "am instrument -w -r \
+  -e class tech.illusion.inkspace.CorpusOnDeviceTest \
+  tech.illusion.inkspace.test/androidx.test.runner.AndroidJUnitRunner"
+pico-cli log -d emulator-5554 --tag System.out -n 0 | grep CORPUS
+```
+
+**通过判据 = 逐项等于 §2 的预期表**，其中"不保证"的那几项（`broken.bin` / `renamed.jpg` 的块数
+与字符数）按 §5 只核对章数。这条测试**是临时件，用完删**——它读的是设备上的绝对路径，进不了
+提交的测试套。
+
+> **Task 12 的实测结果：8 个语料 × 60 项断言全中。** 逐项包括：`blank.txt` 抛
+> `BlankBookFileException`；`broken.bin.txt` 在 H-3 之后被 `sniff` 拒（`UnsupportedBookFormatException`）；
+> `oversize.txt` 在 **1 ms** 内抛 `BookTooLargeException`；`novel-gbk` 的 U+FFFD 为 **0**
+> （GB18030 在 Android 上可用，§5 那条"静态不可判定"由此判定）。两处与预测不符的项见 §5 那两行，
+> 文档早已声明"不保证"，**保持那个 framing**。
+
+### 6.3 屏幕上真能看见的：人眼核对
+
+按下面的顺序点（书架显示的是 `nameWithoutExtension`，按名称排序）：
+
+| # | 打开 | 通过长什么样 | 失败长什么样 |
+|---|---|---|---|
+| 1 | `novel-gbk` | 第一屏是通顺中文；chrome 里 `chapterTitle` 非空、`1/总 · 0%` | 满屏 `�`（GB18030 回落 UTF-8）；或 chapterTitle 空 |
+| 2 | `novel-utf8` | 第一屏与第 1 步**逐字相同**（编码探测对照） | 两者不同 ⇒ 探测或解码链有问题 |
+| 3 | `novel-utf8-bom` | 第一屏与第 2 步逐字相同，且**首字不是不可见方块**（BOM 未剥会让首段变成 `﻿…`） | 首字异常 |
+| 4 | `novel-inline-newline` | chapterTitle 是**真标题**，不是 `第 N 节` | 出现 `第 N 节` ⇒ Critical-2 护栏破了 |
+| 5 | `novel-with-toc` | 能打开、能一直翻到书尾 | 中途卡住或崩 |
+| 6 | `broken.bin` | 书架上出现"无法打开《broken.bin》：…"（H-3 之后应被拒） | 打开成乱码书 ⇒ H-3 被改回了 |
+| 7 | `renamed.jpg` | **先往下滚书架**——10 本书时它落在 `LazyColumn` 的折叠线以下，**不是被过滤**。打开后是乱码段落、不崩溃（**JPEG 漏过是已知边界**） | 崩溃 |
+| 8 | `blank` | "无法打开《blank》：这个文件里没有可读的文字，它可能只包含空格和换行。"（**逐字核对**） | 别的文案，或打开成空书 |
+| 9 | `oversize` | **逐字核对 §2.6 那句中文**；之后书架仍可用 | 卡住 / ANR / 书架失效 |
+| 10 | 回到 `novel-gbk` | 翻若干页 → 回书架 → 打开别的书 → 回书架 → 再打开它，`p/总` 回到离开时那一页 | 回到第 1 页 ⇒ 进度链断 |
+
+第 8 条那句文案 **Task 12 是它第一次在设备上出现**（`BlankBookFileException` 由 `4cd0021` 引入）。
+第 10 条已有设备哨兵：`AppRootWiringInstrumentedTest.leavingAndReopeningABookKeepsItsPosition`
+（真实 `TxtParser` + 真实 `ProgressRepository` + 真实书架点击），所以人眼这一步是**冗余确认**、
+不是唯一防线。
 
 > **每条验收项都要有"通过什么样"和"失败长什么样"两面**（裁决原文），
-> 否则像"62 章"这种结论**不可证伪**。§3 就是那另一面。
+> 否则像"62 章"这种结论**不可证伪**。上表的第 4 列与 §3 就是那另一面。
+
+### 6.4 Task 12 的 instrumented 全量结果
+
+**32/32 全绿**（`:book-android` 16 · `:app` 11 · `:data` 5）。Task 13 加了 5 条双平台哨兵后是
+**37**（`:book-android` 21）。
+
+> **核实条数请直数 `@Test`**（`grep -rnE "^[[:space:]]*@Test"`），别加 XML 目录里的 `tests=`：
+> `:book-android:test` 之类的 JVM 任务跑 debug + release **两个变体**，把所有 XML 加起来会得到
+> 虚高值。这条陷阱在 `verification-methodology.md` 里有专门一节。

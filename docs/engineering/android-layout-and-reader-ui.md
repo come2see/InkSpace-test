@@ -405,6 +405,18 @@ require(abs(actual - expected) < SPACING_TOLERANCE_PX)   // SPACING_TOLERANCE_PX
 - **这条护栏是散文，没有可执行断言**，且这是**明知接受**的：作用域生命周期在这个边界上无法用断言
   表达（`onDispose` 运行时作用域可能刚好还没被取消，检查会漏；已取消时检查本身也在一个不执行的
   协程体内）。**真正的保障是主机制**（`AppNavigator.back()` 的 flush + `gate` 串行化，它有哨兵）。
+- **★ 设备侧也试过，同样做不出来（Task 12 实测，这条是否证，不是"还没试"）。**
+  `AppRootWiringInstrumentedTest` 起初就是冲着这条写的。变异：把 `rememberCoroutineScope()` 从
+  `AppRoot` 顶层挪进阅读器分支内部（`Column` 之前）。结果 **五条全绿，未红**，两种假 DAO 都是：
+  - DAO 一路不挂起时，`CoroutineStart.UNDISPATCHED` 让整个 `flush` 在 `onDispose` 内**同步跑完**，
+    作用域有没有被取消根本没机会生效；
+  - 把 DAO 改成写入前 `delay(50)` **真挂起**一次之后，**仍然全绿**——挂起点之后的恢复跑在了作用域
+    取消生效之前。
+
+  ⇒ **"`flushScope` 位置无可执行断言"这条判定在 instrumented 侧也没被绕过去。**
+  这加强了上面那条"散文护栏、明知接受"，而不是削弱它：现在它是**两个层级都试过**之后的结论。
+  那条测试已改名为 `leavingTheReaderPersistsThePendingAnchor`（它真正守的是"离开阅读器确实落盘"），
+  否证过程写进了它的 KDoc。谁要再试，**请先让它在那个变异下变红，再改名字。**
 
 **`UNDISPATCHED` 为什么承重**：它让协程体在 `onDispose` 内**同步**执行到第一个真正的挂起点，
 于是 `ProgressRepository.flush` 在锁内取待写值快照这一步发生在 `onDispose` 返回**之前**
@@ -677,6 +689,21 @@ SDK（`foundation/material/BackgroundMaterial.kt`）在 `placeWithLayer` 里设
 裁决是**接受"无哨兵"，不要求补像素级截图基线**（设备几何/主题一变就失效）；护栏是人工视觉核对 +
 已归档参考截图 + 上述五处文字记录。机制层面的记录见 `device-pipeline.md` §5。
 
+**⚠️⚠️ 而且"`backgroundMaterial()` 逃出容器圆角裁剪"这条**因果**本轮（Task 12）未能复验。**
+不是没试，是**取不到证据**，原因要写清楚，别当成"已复验"：
+
+- manifest 里只有 `MAIN` / `LAUNCHER`，**没有直接进入阅读页的 intent 通道**，所以起不了一个
+  "开机即阅读页"的进程去截图；
+- `pico-cli shell input tap` 对空间容器**一个事件都送不到**（`device-pipeline.md` §5），
+  所以也没法从书架点进去；
+- 测试内持屏截图这条路**在书架上可行**，但一旦切到阅读页，`createComposeRule` 那个
+  `ComponentActivity` 的面板就**从空间场景里消失**了，截到的不是它。
+
+⇒ **"整块面板同一色"这个决定仍然建立在一条未复验的因果上。** 目前只有一条**旁证**：生产书架面板
+用的是普通 `Modifier.background()`，实测截图**四角全圆**——与"Compose 绘制会被容器裁圆、而合成器
+材质层不会"这个机制**一致**，但它证的是前半句，没有直接证到后半句（材质层逃出裁剪）。
+要真正复验，需要一个能把阅读页面板送进空间场景的入口（加一个临时 intent 通道，或在头显里人工点进去）。
+
 ---
 
 ## 5. UI 验收里不可自动化的部分（对本层的含义）
@@ -845,7 +872,17 @@ H-2 把 `segmentText` 从 `private` 改成 `internal`（不影响调用点）。
   `PageRendererSegmentTest`（5 条纯 JVM）已实跑并绿，M1/M2/M3 三格变异对照都读过失败消息。
   H-2 缺的只是 androidTest 那一侧的重跑。
 
-### 8.3 两条待补的 instrumented 哨兵（`createComposeRule()` 已在 PICO 模拟器上跑通，边际成本低）
+### 8.3 两条待补的 instrumented 哨兵 —— **已补（Task 12），第 (c) 条被否证**
+
+**已实现为 `app/src/androidTest/.../AppRootWiringInstrumentedTest.kt`（5 条，设备上全绿）。**
+第 1 条与第 2 条的 (a)(b) 都做成了并各有变异对照（删 `runCatching` ⇒ 恰好 1 条红；
+"‹ 书架"不调 `navigator.back()` ⇒ 3 条红，均 `ComposeTimeoutException`）。
+**第 2 条的 (c) —— `flushScope` 取自哪一层 —— 试了，做不出来**：变异下五条全绿，连"写入前真挂起"
+的假 DAO 也不红。详见 §3.4 里那条否证记录。这正是下面原文要求的"试不出来就如实记为仍无哨兵"。
+另外顺带补了第 5 条 `leavingAndReopeningABookKeepsItsPosition`（M1 验收准则 6 的设备哨兵，
+走真实 `TxtParser` + 真实 `ProgressRepository` + 真实书架点击）。
+
+以下保留原计划描述，作为"当时怎么设计的"记录：
 
 1. **定时落盘的 `runCatching` 哨兵（约 15 行）—— 目前唯一"静默且可测"的缺口。**
    假 DAO 让**第一次** `upsert` 抛异常、之后正常；组合 `AppRoot`（或复制那段 `LaunchedEffect` 的循环形状）
@@ -867,6 +904,9 @@ H-2 把 `segmentText` 从 `private` 改成 `internal`（不影响调用点）。
 - **`ReaderScreen` 那"一帧分叉"**（§3.6）：M1 没有改字号入口、走不到，留作 M2。
 - **`PageSurface` 存容器原始尺寸这一形态：哨兵状态明确为无**（§3.5）。
 - **`UnsupportedBookFormatException` 的文案没在真机上看过折行/截断**（`DevShelfScreen` 的错误行是单个 `Text`）。
+- **书架用 `LazyColumn`，所以"某本书不在屏幕上"不等于"它被过滤掉了"。** Task 12 实测：推 10 本
+  语料时 `renamed.jpg` 落在折叠线**以下**，第一屏看不到它——那是需要往下滚，**不是**扩展名筛选或
+  `sniff` 把它挡了。核对语料时若发现少了一本，先滚到底再判断。
 - **窗口默认尺寸 `1080x640`、正文字号 `20.dp`、定时 flush 周期 10s** 均为待校准项（§5）。
 - **真机（唤醒态）instrumented 验证仍待一次运行**；另记录 13 次会话中出现 **1 次 `AppNotIdleException` flake**
   ——(E) 是唯一依赖 Espresso idling 的断言。
