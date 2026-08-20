@@ -565,6 +565,15 @@ composable 里各写一份 dp 常量，就是同一个数被算两次。
    `the sniff gate cannot tell these three apart - hence open classifies first` 钉成可执行文档。
    **谁将来给 `sniff` 加第四个"非内容"拒收原因，请同时在那条用例里补一行、在这里补一个分支。**
 
+> **交叉参照**：`book-core-contracts.md` §5.1 曾把"`false` ⇒ 单一 `UnsupportedBookFormatException`"
+> 写成硬性调用方契约——那正是 `de389cd` 修掉的 bug 的原样。**已更正**，两处现在说同一件事。
+> 若你在别处（旧报告、旧 commit message）看到"直接抛 `UnsupportedBookFormatException`"的措辞，
+> 以本节与 §5.1 为准。
+>
+> 另注：错误分类还有**第二个投放点**在 `parse` **之后**——"非零字节但只含空白"的文件 `sniff` 会
+> 放行，却解成 0 块、开成一张无解释的白页；那一类的判据是 `blocks.isEmpty()`，不在 `sniff` 侧。
+> 该分支正在增补，本文不预先写死类名。
+
 ---
 
 ## 4. 真机视觉反馈推翻的设计决定（保留被推翻的原文）
@@ -629,7 +638,7 @@ SDK（`foundation/material/BackgroundMaterial.kt`）在 `placeWithLayer` 里设
 > **不是**真机空间输入链路。真机上"射线点击左侧真的翻页"这件事**只能人工验收**。
 
 同一类"只能在设备上定"的还有：`PaperSepia` / `PaperNight` 两套纸主题**至今无真机截图**
-（深色纸上跟随 `PicoTheme` 的"‹ 书架"药丸最可能还需再调一次）；窗口默认尺寸 `1080x640dp` 与正文字号
+（深色纸上跟随 `PicoTheme` 的"‹ 书架"药丸最可能还需再调一次）；窗口默认尺寸 `1080x640` 与正文字号
 `BodyFontSize = 20.dp` 是**校准项、不是禁改项**（spec §7.6 要求真机定，校准结论要写进验收报告）。
 
 ---
@@ -725,6 +734,19 @@ helper 的独立哨兵只有 `blankLineParagraphSpacingEqualsMeasuredLineHeight`
 
 ### 7.4 `:app` JVM 单测（`AppNavigatorTest` / `ContentHashTest`，25 条基线）
 
+> **"25 条"是 `09917c3` 那一轮的基线，不是末态。所有 `x/25` 都要按当时那 25 条读。**
+>
+> **分母是 `:app` 的整个 JVM 单测套件，不是标题里那两个类。** 实测拆分：`09917c3` 时
+> `AppNavigatorTest` **6** + `ContentHashTest` **4** + `ReaderViewModelTest` **15** = **25**。
+> 标题只点名前两个类，是因为**变异只打在它们守的代码上**；`ReaderViewModelTest` 那 15 条
+> 在本矩阵里全程是"从不变红的那一坨"——**它们在分母里，只是不在任何红集合里**。
+> 别把它当成"矩阵外的 15 条"另算一遍。
+>
+> 同一口径下的时间轴（实测）：`bd45f96` = 10 + 4 + 15 = **29**；
+> `40325d2`（末态）= 13 + 4 + 15 = **32**。增量全在 `AppNavigatorTest`
+> （`de389cd` 的 `sniff` 三成因分类 +3）。本轮修复后还会增，见
+> `persistence-and-build.md` §7.4 的计数表。
+
 | # | 变异 | 红集合 | 失败消息（首行） |
 | --- | --- | --- | --- |
 | M1 | 删 `open()` 里换书前的 flush | 1/25：T2 | `expected:<[flushed:A, created:B]> but was:<[created:B]>` |
@@ -790,6 +812,6 @@ H-2 把 `segmentText` 从 `private` 改成 `internal`（不影响调用点）。
 - **`ReaderScreen` 那"一帧分叉"**（§3.6）：M1 没有改字号入口、走不到，留作 M2。
 - **`PageSurface` 存容器原始尺寸这一形态：哨兵状态明确为无**（§3.5）。
 - **`UnsupportedBookFormatException` 的文案没在真机上看过折行/截断**（`DevShelfScreen` 的错误行是单个 `Text`）。
-- **窗口默认尺寸 `1080x640dp`、正文字号 `20.dp`、定时 flush 周期 10s** 均为待校准项（§5）。
+- **窗口默认尺寸 `1080x640`、正文字号 `20.dp`、定时 flush 周期 10s** 均为待校准项（§5）。
 - **真机（唤醒态）instrumented 验证仍待一次运行**；另记录 13 次会话中出现 **1 次 `AppNotIdleException` flake**
   ——(E) 是唯一依赖 Espresso idling 的断言。

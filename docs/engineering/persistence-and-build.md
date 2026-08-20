@@ -702,8 +702,27 @@ exclude(group = "androidx.compose.foundation", module = "foundation-android")
 这条曾被当作"Material 违规"提出过，裁决是：**不是违规**，理由是分叉版沿用 androidx 包名
 （已在本机**解包核实**：`com.pico.spatial.ui:ui` 提供 `androidx/compose/ui`，
 `com.pico.spatial.ui.foundation:foundation-android` 提供 `androidx/compose/foundation`）。
-裁决还附了"判断错误的代价"：**无** —— exclude 会让真正的 androidx 版本根本不在 classpath 上，
-所以这些 import 解析到的**只能**是分叉版。
+裁决还附了"判断错误的代价"：**无**。
+
+> ⚠️ **但那条裁决附带的机理推理曾被写成一个过强的全称命题，这里更正。** 原话是"exclude 会让真正的
+> androidx 版本根本不在 classpath 上，所以这些 import 解析到的**只能**是分叉版"。
+> **这只对被 exclude 的那五个构件成立**（`ui` / `ui-graphics` / `ui-text` / `foundation` /
+> `foundation-android`，见 §6.1 的代码块）。**exclude 列表之外的 androidx compose 构件照常在
+> classpath 上**，实测（`40325d2`，`./gradlew :app:dependencies --configuration debugRuntimeClasspath`，
+> 766 行输出）：
+>
+> - `androidx.compose.foundation:foundation-layout:1.10.4`（及 `foundation-layout-android:1.10.4`）—— **存在**
+> - `androidx.compose.ui:ui-unit:1.10.4` / `ui-geometry:1.10.4` / `ui-util:1.10.4` —— **均存在**
+> - `com.pico.spatial.ui.foundation:foundation-android` → 解析为 **1.0.5**（印证 §6.1 那张表；
+>   **不是** BOM 里的 `6.0.0`）
+> - `grep -c 'androidx.compose.material'` → **0**（`:app` 的 exclude 生效，与 §6.3 的 0-vs-3 表一致）
+>
+> **所以正确的表述是**：`androidx.compose.foundation.layout.*` 与
+> `androidx.compose.ui.unit` / `.geometry` / `.util` 这几个 import **实测来自官方 androidx 1.10.4**，
+> 而不是分叉版。它们**照样是允许的**——分叉版与官方版在这几个包上**没有包名冲突**（分叉版根本不提供
+> 它们），这也正是它们不需要被 exclude 的原因。结论（"这些 import 不是 Material 违规"）不变，
+> **变的是理由**：从"只能是分叉版"改成"两侧包名不冲突"。这一段的机理关系到 §8 第 1 条那个矛盾，
+> 见那里。
 
 **一个具体的推论实例**：`BasicText` 的正确 import 是
 **`androidx.compose.foundation.text.BasicText`**，不是
@@ -906,11 +925,37 @@ bookcore:    99 tests, 0 failed
 android(:data): 5 tests, 0 failed
 ```
 
-（`:book-core` 后经加固轮升到 101、`:book-android` 0→5、`:app` 25→29；`:data` 未被加固轮触及，仍是 11。）
+**JVM 单测计数的时间轴**（上面那段是 Task 9 当时的快照，不是末态；这是本组文档里**唯一**写出末态
+计数的地方，所以把三个时点都列出来，避免读者拿其中任一个去 diff）：
+
+| 时点 | `:book-core` | `:book-android` | `:app` | `:data` | 合计 |
+| --- | --- | --- | --- | --- | --- |
+| Task 9 当时（上面那段输出） | 99 | 0 | 25 | 11 | 135 |
+| 加固轮 `bd45f96` | 101 | 5 | 29 | 11 | 146 |
+| **文档提交时 `40325d2`（末态）** | **104** | **5** | **32** | **11** | **152** |
+
+差额的归属：`de389cd`（`sniff` 三成因分开报错）给 `:app` **+3**（全在 `AppNavigatorTest`）；
+`8aa843f`（认下「第N集」卷标记）给 `:book-core` **+3**。
+`:app` 那 32 条的按类拆分（`AppNavigatorTest` 13 + `ContentHashTest` 4 + `ReaderViewModelTest` 15）
+见 `android-layout-and-reader-ui.md` §7.4 的黄框——**那里的 `x/25` 分母也是整个 `:app` 套件**，
+不是标题点名的那两个类。
+
+> ⚠️ **152 是实测于 `40325d2` 的数，本轮后续修复还会再增。** 若你数出来更多，先假设是新增用例，
+> 别当成计数错误；要核实就直接数 `@Test`（`grep -rho "@Test" <module>/src/test | wc -l`），
+> 不要拿这张表当权威。`:data` 的 11 从头到尾没被动过，可以当校准基准。
+>
+> 另：`:data` 的 5 条 androidTest 与 `:book-android` 的 androidTest 都**不在**上面这些数里
+> ——这张表只数 JVM 单测。
 
 ---
 
 ## 8. 已知矛盾与未验证项（**不挑一个，两边都写出来**）
+
+> **关于本文里 `task-N-report.md:NNN` 这类引用**（本节与 §4.2 各有几处）：那些文件在
+> `.superpowers/sdd/`，**该目录不在 git 里，且会随工作区一起删除**。所以这些 `file:line`
+> **不是可以去核对的指针，只是保留出处以作溯源**——每一处被引的实质内容都已经**内联在紧邻的
+> 文字里**（构件清单、冲突的两种说法、归属的两种记法），删掉那些报告不会让本文缺信息。
+> 后来者不必去找那些行号。
 
 1. **`androidx.compose.foundation.layout.*` 究竟来自 fork 还是 androidx？两份报告冲突。**
    - `task-1-report.md:359`：exclude 生效后"仍保留的 androidx compose 构件"包括
@@ -923,10 +968,17 @@ android(:data): 5 tests, 0 failed
      所以 `Box/Column/Row`（在 `foundation-layout` 里）与 `Dp/sp`（在 `ui-unit` 里）
      很可能来自**官方 androidx 1.10.4**，而 `Modifier`（在 `androidx.compose.ui:ui` 里）
      来自分叉版。`task-8-report.md:8.6` 也把 `ui-unit` 明确记为"**官方** `ui-unit` 提供"。
-   - **⇒ `task-10-report.md` 那句"全部来自分叉版"是过度概括。** 但本文**未跑 Gradle 复核**
-     （派发禁止），故标为**未验证**。要复核就跑
-     `./gradlew :app:dependencies --configuration debugRuntimeClasspath`（**变量加引号、不加 `-q`**）。
+   - **⇒ 这个矛盾已被判定，方向与上面的机理推理一致：`task-1-report` 的清单是对的，
+     `task-10-report.md` 那句"全部来自分叉版"是过度概括。**
+     **已实测确认（`40325d2`）**，`./gradlew :app:dependencies --configuration debugRuntimeClasspath`
+     （**变量加引号、不加 `-q`**，766 行输出）：
+     - `androidx.compose.foundation:foundation-layout:1.10.4`（及 `-android:1.10.4`）—— **存在**
+     - `androidx.compose.ui:ui-unit:1.10.4` / `ui-geometry:1.10.4` / `ui-util:1.10.4` —— **均存在**
+     - `com.pico.spatial.ui.foundation:foundation-android` → **1.0.5**（不是 BOM 的 `6.0.0`，
+       与 §6.1 的表一致）
+     - `grep -c 'androidx.compose.material'` → **0**（exclude 生效，与 §6.3 的 0-vs-3 表一致）
    - **实践影响很小**：无论来自哪一侧，这些 import 都是允许的；被禁的只有 material/material3。
+     但 §6.2 那句"解析到的**只能**是分叉版"因此是错的，已在那里更正为"两侧包名不冲突"。
 
 2. **`indent` 探针事故的归属**：`task-8-report.md:2053` 记为"Task 4"，
    `task-2-report.md:629` 原文实为 **Task 2**。本文按原始报告（Task 2）。

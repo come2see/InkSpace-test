@@ -349,7 +349,7 @@ SDK 的 `foundation/material/BackgroundMaterial.kt` 在 `placeWithLayer` 中设
 
 - **真机（唤醒态）instrumented 验证仍待一次运行**（Task 10 park 项）。
   另记录：13 次会话中出现 **1 次 `AppNotIdleException` flake**，(E) 是唯一依赖 Espresso idling 的断言。
-- **窗口默认尺寸 `1080x640dp` 与正文字号 `20.dp` 是校准项，不是禁改项**（spec 7.6 要求真机校准）。
+- **窗口默认尺寸 `1080x640` 与正文字号 `20.dp` 是校准项，不是禁改项**（spec 7.6 要求真机校准）。
   校准结论要写进验收报告。
 
 ### 写 Compose instrumented 测试时踩过的两个坑

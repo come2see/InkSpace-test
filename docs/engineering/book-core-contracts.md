@@ -180,11 +180,36 @@ if (target == 0) return Anchor.START
 
 | 常量 | 值 | 来源 | 量的时候看到了什么 |
 | --- | --- | --- | --- |
-| `MAX_HEADING_LENGTH` | `30` | **拍的**（简报原值，从未按语料重新标定） | 按中文标题定的。实测 `"Chapter 12: The Long and Winding Road Home Again"`（48 字符）被拦掉 → 整本英文/混排 TXT 退化成固定分节。中文书不受影响。 |
+| `MAX_HEADING_LENGTH` | `30` | **拍的**（简报原值，从未按语料重新标定） | 按中文标题定的。实测 `"Chapter 12: The Long and Winding Road Home Again"`（48 字符）被拦掉 → 整本英文/混排 TXT 退化成固定分节。中文书不受影响。**注意它已不再管所有模式**，见下一行。 |
+| `MAX_VOLUME_HEADING_LENGTH` | `MAX_HEADING_LENGTH * 2` = `60` | **判断值，不是测量值** | 只作用在卷标记模式 `^第[数字]+集.*$` 上。实测**只给出下界**：真实语料里 43 条段首卷标记，30 字上限拒掉 3 条，实测长度 **31/32/32**——这只证明"30 不够"，**给不出上界**。设成 32 就是拿一个样本当普适下界（本项目在这个陷阱上栽过两次：`SPACING_TOLERANCE_PX` 的 `0.6px`、`PageRenderer` 里那处已清理的）。60 的理由是**形状**：卷标记常把卷名与首章名连写（语料里有一条形如 `第四十七集<卷名>第三百二十三章<章名>`），自然长度是"两个标题之和"，故给 `2 ×`。**这个 2 倍是判断**；将来出现更长的真实样本，改的是这个判断，不是"再往上贴一格"。 |
 | `SENTENCE_END_CHARS` | `"。；;"` | **量出来的**，且比上游指示**窄** | 见 §3.3 的对照表 |
 | `NUMERALS` 含 `两/兩` | — | 量出来的 | 加之前 `第两百三十五章 决战` 漏切（网文高频写法），实测该段被跳过 |
 | `SUFFIX_DELIMITERS` 含左括号类 | — | 量出来的 | `楔子（上）`/`序章(一)`/`楔子[上]` 比 `楔子·雪夜` 更常见 |
 | `fallbackParagraphsPerSection` | `200` | 拍的（默认参数） | 无标定记录 |
+
+> **长度上限已不再是"一个常量管所有模式"。** 它随 `HeadingPattern.maxLength` **逐条携带**，
+> 且施加位置**已移进匹配循环内部**。`HeadingPattern` 的 `maxLength` **刻意没有默认值**——
+> 新增模式必须显式选一个额度，不能靠继承一个隐式默认悄悄拿到豁免。
+
+#### 3.2.1 卷标记（`第N集`）的额外额度：一次**方向是逆的**豁免
+
+这条豁免值得单独说，因为它违反直觉，而它的完整取舍此前只活在 `ChapterSplitter` 里
+`MAX_VOLUME_HEADING_LENGTH` 那段 KDoc 上（`8aa843f`）。
+
+- **方向是逆的。** 「集」是**新加进**编号模式的字符，它**新引入**了"`第二集团军…` 这类正文短句被误切
+  成章节"的风险；而 `MAX_VOLUME_HEADING_LENGTH` 恰好**只**作用在这条新模式上——也就是说
+  **豁免放宽的正是最需要守卫的那个位置**。这不是自然的事，是一次明知的交换。
+- **换来的**：真实中文网文语料里 43 条位于段落首行的卷标记，识别数 **0 → 43**；全书章数 **371 → 414**。
+- **付出的**：这条模式的误切窗口从 30 字扩到 60 字。语料里**没有**该形状的正文，所以这份风险是
+  **未测量**，不是零。由 `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading`
+  钉住（见 §3.7 第 5 条）。
+- **方向上仍然接受**，依据是 §3.3 末尾那条严重度排序：**目录空洞比多一条假条目更糟**。
+- **一条不能用的收窄办法**：「要求「集」后必须跟分隔符」能把误切风险压回去，但真实语料里实测存在
+  一条**「集」后连空格都没有**的合法卷标记（就是上面那条 `第四十七集<卷名>第三百二十三章<章名>`），
+  用了这招就是真实漏切。**不用这招**——写下来是为了让后来者不必再试一遍。
+- **豁免范围刻意压到「集」一个字符。** `卷`/`篇` 同样是卷级词，直觉上"该一起豁免"，但它们的额度
+  **一字未动**：裁决只覆盖「集」，放宽一条**已在服役**的模式需要它自己的实测支撑。将来若 `第N卷`
+  也观测到连写形态，把它从章标记那条挪到卷标记这条是一行改动——**但要带着自己的测量来**。
 
 ### 3.3 `SENTENCE_END_CHARS` 为什么只收纯句末标点（曾经打算 X → 实测 Y → 改成 Z）
 
@@ -214,7 +239,9 @@ if (target == 0) return Anchor.START
 
 `HEADING_PATTERNS` 里的 `^` 与 `isHeading` 用的 `Regex.matches()`（本身要求全串匹配）互为冗余。实测：
 
-- 三条模式的 `^` **全部**去掉 → **零测试变红**（`matches` 还在锚）；
+- 四条模式的 `^` **全部**去掉 → **零测试变红**（`matches` 还在锚）；
+  （该实测是在只有三条模式时做的；`8aa843f` 加入卷标记后成了四条，冗余关系不变——`^` 与 `matches`
+  仍然逐条互为冗余。`ChapterSplitter` 的类 KDoc 此处仍写着"三条"，那是过时的计数，不是别的模式。）
 - `matches` 换成 `containsMatchIn` 而保留 `^` → **零测试变红**（`^` 还在锚）；
 - 两者**同时**失效 → `does not treat a short mid-paragraph mention of 第一章 as a heading` 与
   `anchor guard still holds for multi-line paragraphs` 立刻变红。
@@ -230,13 +257,21 @@ if (target == 0) return Anchor.START
 
 ### 3.5 `isHeading` 的顺序约束（改动前必读）
 
-守卫顺序是 **判空/长度 → 句末标点 → 正则**。
+守卫顺序是 **判空 → 句末标点 → （长度 `&&` 正则）**。
+
+⚠️ 早先这里写的是"判空/长度 → 句末标点 → 正则"，把长度画成了一道**模式无关的前置闸**。
+`8aa843f` 之后不再是那样：**长度上限按模式各自决定、施加位置在匹配循环内部**
+（`HEADING_PATTERNS.any { line.length <= it.maxLength && it.regex.matches(line) }`）。
+本节是"改动前必读"，所以这个顺序按最新形态写：
 
 - **判空必须排在 `line.last()` 之前**。空段落与纯空白段（TXT 里都很常见）trim 后是空串，此时 `last()`
   抛 `NoSuchElementException`——**这是崩溃而非误判**。把判空移到句末守卫之后、或把守卫内联回调用处的循环，
   都会静默重新引入这个崩溃面。由 `handles empty and blank paragraphs without crashing` 钉住。
-- **新增模式不得把守卫写进正则内部**——那样会给后来者留下绕过的口子。三道守卫在模式匹配**之前**统一施加，
-  因此对所有 `HEADING_PATTERNS` 等效生效。
+- **`line.length <= it.maxLength` 排在 `it.regex.matches(line)` 之前只是为了省求值**，`&&` 的短路顺序
+  在**性能上**承重（本类对每个段落都会走一遍），在**结果上**不承重——反过来写结果一样。实测
+  **0 条测试依赖该次序**。别把它记成正确性约束。
+- **新增模式不得把守卫写进正则内部**——那样会给后来者留下绕过的口子。判空与句末两道守卫在模式匹配
+  **之前**统一施加，对全部 `HEADING_PATTERNS` 等效生效；长度守卫则**刻意逐条**施加（见 §3.2.1）。
 
 ### 3.6 `firstLineOf`：入参"不含 `\n`" ≠ "保证单行"
 
@@ -276,16 +311,21 @@ if (target == 0) return Anchor.START
    要处理需要额外信号（"连续 N 段都是标题"判为目录区、或标题间正文段数中位数异常）。
 4. **短对话误切**：实测 `"第三章 我还没写完呢。"` 若不以句末标点结尾就会被切。现有防护的边界是
    "段首 + 短"，不是"真的是标题"。
+5. **段首以 `第N集` 开头的正文会被误切成卷标记**，且误切窗口是 **60 字**而不是 30
+   （`^第[数字]+集.*$` 独享 `MAX_VOLUME_HEADING_LENGTH`，见 §3.2.1）。典型形状是
+   `第二集团军…` 这类。真实语料里**没有观测到**该形状的正文，所以这份风险是**未测量、不是零**——
+   这也是它作为"已知边界"而不是"已知 bug"留着的理由。由
+   `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading` 钉住。
 
 **漏切（假阴性：目录空洞或整本退化）**
 
-5. **繁体/大写数字**：`第壹章`/`第贰章` 全部漏切（实测整本 `n=1`）。
-6. **手工空格分隔**：`第 一 章 初见` 漏切（`第` 后紧跟空格）。
-7. **裸序号式标题完全不支持**：`一、初见`、`1. 开端`、`01 开端`、`(一)` 实测全部退化成固定分节。
+6. **繁体/大写数字**：`第壹章`/`第贰章` 全部漏切（实测整本 `n=1`）。
+7. **手工空格分隔**：`第 一 章 初见` 漏切（`第` 后紧跟空格）。
+8. **裸序号式标题完全不支持**：`一、初见`、`1. 开端`、`01 开端`、`(一)` 实测全部退化成固定分节。
    **退化不报错、不异常**，用户看不出是解析失败还是这本书本来就没目录。
-8. **标题与副标题分行**：`第一章`（独占一段）+ 章名在下一段 → 章节位置对，但标题只剩 `第一章`，
+9. **标题与副标题分行**：`第一章`（独占一段）+ 章名在下一段 → 章节位置对，但标题只剩 `第一章`，
    目录里一排"第一章 / 第二章"没有章名。
-9. **`MAX_HEADING_LENGTH = 30` 对英文偏紧**（§3.2）。`Chapter One`（英文数字）与 `Chapter IV`（罗马数字）
+10. **`MAX_HEADING_LENGTH = 30` 对英文偏紧**（§3.2）。`Chapter One`（英文数字）与 `Chapter IV`（罗马数字）
    也不匹配。
 
 **已确认不是问题的（实测）**：全角冒号 `第一章：初见`、顿号 `第一章、初见`、标题前缩进空格、
@@ -395,8 +435,31 @@ if (target == 0) return Anchor.START
 - **但它确实看一个大小：0 字节直接拒。** 两者不矛盾，判据不同：**上限**是收编策略（是文本、但这一版读不下），
   **0 字节**是"这里没有内容可读，连格式都无从谈起"。
 
-> **调用方契约（硬性）**：**必须在 `parse` 之前调用 `sniff`，并把 `false` 变成一个错误态**
-> （抛 `UnsupportedBookFormatException`，其 message 面向用户、可直接展示）。
+> **调用方契约（硬性）**：**必须在 `parse` 之前调用 `sniff`；`false` 必须变成一个错误态，但不能是
+> 单一的错误态**——`false` 要先经过一次**独立的成因分类**，再抛对应的异常（每个异常的 message
+> 面向用户、可直接展示）。
+>
+> **为什么不能直接 `false ⇒ UnsupportedBookFormatException`**（这是 `de389cd` 修掉的 bug，不是
+> 假想）：`sniff` 因**三个互不相关的成因**返回同一个 `false`——**不是常规文件** / **零字节** /
+> **内容不像文本**。把这个 `Boolean` 直接映射成"格式不支持"，点开一本刚被删掉的书的用户会看到
+> "内容不像文字"，即**说错**，而不只是不够具体。
+>
+> **分类必须发生在 `sniff` 之后，不是之前。** 放在之前 = 把 `sniff` 的前置条件复制一份出来，两处
+> 判据会各自漂移；而且会打红 `AppNavigatorTest` 里 6 条**不落盘**的时序用例（那些用例用替身解析器
+> 与只当"名字 + 身份"用的 `File`，前置闸会去摸磁盘）。现在的形态是 `AppNavigator.whyItCannotBeOpened`
+> ——`sniff` 已经说了"不收"，它只回答"**为什么**不收"，每个分支都是关于这个文件**独立重新求值**
+> 的事实，所以最坏的退化是新的拒收原因落到 `else` 上被说成"内容不像文字"（不够具体），说不出假话。
+>
+> **哨兵**：`the sniff gate cannot tell these three apart - hence open classifies first` —— 它断言
+> 这三种输入 `sniff` 全都返回 `false`，也就是"闸门自己分不出来，所以 `open` 必须先分类"。
+>
+> **分类是可扩展的，不要把它记成"恰好三类"。** 当前 `whyItCannotBeOpened` 给出三类
+> （`BookFileMissingException` / `EmptyBookFileException` / `UnsupportedBookFormatException`），
+> 但这只是"今天已知的成因数"。谁给 `sniff` 加新的"非内容"拒收原因（不可读、权限不足……），要同时
+> 在那条哨兵用例里补一行、在 `whyItCannotBeOpened` 里补一个分支。**另有一类正在增补**：内容非零
+> 字节但全是空白的 `.txt` 会开成一张无解释的白页；它的判据**不在 `sniff` 侧**，而是在 `parse`
+> **之后**看 `blocks.isEmpty()`——也就是说这个"错误分类"体系有两个投放点，`sniff` 之后与 `parse`
+> 之后，别把它们混成一处。
 >
 > 因为 `parse` **不负责**判定格式，也**不保证**在非文本输入上抛异常：`String(bytes, UTF_8)` 把不可解码
 > 字节换成 U+FFFD，而 **U+0000 在 Java 里不算空白字符**、活过 `trim`/`filter`，于是一个 NUL 密集的二进制
@@ -626,7 +689,7 @@ KDoc、钉子测试因此原样有效。**块结构一字不动**，排版层与
 
 | 守卫 | 多行形态 | 首行 | 为什么仍然拦住 | 实测 |
 | --- | --- | --- | --- | --- |
-| 起始锚定 | `他说第一章很好\n然后走了` | `他说第一章很好` | 首行不以 `第` 开头，三条模式全失配 | ✅ 1 章（sentinel） |
+| 起始锚定 | `他说第一章很好\n然后走了` | `他说第一章很好` | 首行不以 `第` 开头，四条模式全失配 | ✅ 1 章（sentinel） |
 | 句末标点 | `第三章 我还没写完呢。\n作者留言。` | `第三章 我还没写完呢。` | 首行**末字**是 `。` | ✅ 1 章 |
 | 长度上限 | 37 字首行 + `\n（此处省略两千字）` | 同左首行 | 首行本身 > 30 | ✅ 1 章 |
 
@@ -899,18 +962,20 @@ clamp 之后循环体里的旧判断成了**不可达死代码**，一并删掉�
 
 | 变异 | 变红的用例 |
 | --- | --- |
-| 去掉 `MAX_HEADING_LENGTH` | `does not treat a long paragraph starting with 第一章 as a heading` |
+| 去掉长度上限**这道守卫本身**（`any {}` 里只留 `regex.matches`，全部模式都不再限长） | `does not treat a long paragraph starting with 第一章 as a heading`（该次实测在长度还是单常量、模式还只有三条时做的；四条模式下重跑可能不止这一条，**未复测**） |
+| 把卷标记的额度收回 30（`MAX_VOLUME_HEADING_LENGTH` → `MAX_HEADING_LENGTH`，其他模式不变） | **2 红**：`KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading` / `volume headings get a longer length allowance than chapter headings` |
+| 删掉卷标记模式整条（`HEADING_PATTERNS` 从四条回到三条） | **3 红**：上面两条 + `splits on 第N集 volume headings` |
 | 去掉句末标点守卫 | `does not treat a sentence ending paragraph as a heading` |
 | 句末集合加进 `！？…` / 加进半角 `.` | `keeps chapter titles ending with question or exclamation marks` / `keeps english headings ending with a period` |
 | 数字集去掉 `两/兩` | `splits on 两 as a chapter numeral` |
 | 分隔符集合去掉左括号类 | `splits on unnumbered headings with bracket suffixes` |
-| 第三条模式允许**裸后缀** | `does not treat body text containing 序言 as a heading` |
+| **无编号词**那条模式（`UNNUMBERED_WORDS`，`HEADING_PATTERNS` 的第四条）允许**裸后缀** | `does not treat body text containing 序言 as a heading` |
 | 判空排到 `last()` 之后（崩溃面复原） | `handles empty and blank paragraphs without crashing` |
 | sentinel 不插入 / 插到中间 | `first chapter starts at block zero even if heading appears later` / `chapters are strictly ascending by startBlock` |
 | 整体逆序 | `chapters are strictly ascending by startBlock` + 另 11 条（含 `TxtParserTest` 两条） |
 | `fixedSections` 无视入参 | `falls back to fixed size sections when no headings found` |
 | **只把 `matches` 换成 `containsMatchIn`（保留 `^`）** | **零变红** |
-| **只去掉三条模式的 `^`（保留 `matches`）** | **零变红** |
+| **只去掉全部模式的 `^`（保留 `matches`）** | **零变红**（实测时是三条模式；`8aa843f` 后为四条，逐条冗余关系不变） |
 | 起始锚定真正失效（模式前加 `.*`） | `anchor guard still holds for multi-line paragraphs` + `does not treat a short mid-paragraph mention of 第一章 as a heading` |
 | 取整段而不是首行（= Critical-2 修复前） | `treats the first line of a paragraph as the heading` + 两条 `KNOWN LIMITATION`/长度用例 + `TxtParserTest` 的 `splits chapters when a heading shares its paragraph with the first body line` |
 | 首行不 `trim` | `treats the first line of a paragraph as the heading` |
@@ -973,7 +1038,8 @@ T1 唯一覆盖"整个块比一行还短、`ends` 只有一个元素"这条路�
 | --- | --- | --- | --- |
 | `MAX_FILE_SIZE_BYTES` | 32 MiB | **估算**（3× 峰值同为估算） | M7 真机阶段，用实际堆上限 + 大文件解析内存采样 |
 | `NUL_RATIO_THRESHOLD` | 0.3 | **拍的**（简报原值，无人重新标定；无边界用例） | 有真实误判语料时。**不要用 §5.5 那两个夹具数字去调它** |
-| `MAX_HEADING_LENGTH` | 30 | **拍的**（按中文标题） | 要支持英文/混排 TXT 时（实测 48 字英文标题被拦） |
+| `MAX_HEADING_LENGTH` | 30 | **拍的**（按中文标题）。**已不再管所有模式**，见下一行 | 要支持英文/混排 TXT 时（实测 48 字英文标题被拦） |
+| `MAX_VOLUME_HEADING_LENGTH` | 60 = `MAX_HEADING_LENGTH * 2` | **判断值**——本表里最新、也最容易被误读成"量出来的"的一条。实测**只给出下界**：3 条被 30 拒掉的真实卷标记长 **31/32/32**，这只证明"30 不够"，给不出上界。**不许拟合成上限**（设成 32 就是拿一个样本当普适下界，本项目已在 `SPACING_TOLERANCE_PX` 的 0.6px 上栽过）。`2 ×` 的依据是**形状**：卷标记常把卷名与首章名连写，自然长度是两个标题之和 | 出现更长的真实卷标记样本时——改的是"2 倍"这个判断，不是"往上贴一格"。完整取舍（含那条**不能用**的收窄办法）见 §3.2.1 |
 | `SENTENCE_END_CHARS` | `。；;` | **量出来的**（§3.3 有正反对照） | 出现新的、不以 `。` 结尾的误切样本时 |
 | `fallbackParagraphsPerSection` | 200 | 拍的 | — |
 | `sniffBytes` | 4096 | 拍的（沿用常规做法） | 注意它是 §7.1 那个 bug 影响面被放大的原因（≈2048 个 UTF-16 字符） |
@@ -1009,7 +1075,9 @@ T1 唯一覆盖"整个块比一行还短、`ends` 只有一个元素"这条路�
 2. **章表**：输出按 `startBlock` **严格升序**？首项是 0（否则 §8.5 陷阱 A 在你的格式上就是**常规路径**，
    调用方必须 `coerceAtLeast(0)`）？
 3. **`sniff`**：只看内容不看扩展名？不看大小上限（大小由 `parse`/`parseMeta` 抛 `BookTooLargeException`）？
-   调用方会把 `false` 变成错误态？
+   调用方会把 `false` 变成**多类**错误态（不是一类）——`false` 先经一次独立的成因分类再抛，
+   分类发生在 `sniff` **之后**？你的格式若引入新的"非内容"拒收原因，`whyItCannotBeOpened` 里补了
+   分支、哨兵用例里补了一行？（§5.1）
 4. **大小守卫**：在**读文件之前**？`>` 而不是 `>=`？`parseMeta` 也施加？默认值有独立用例钉住？
 5. **charset**：`parseMeta` 那份**没有**被持久化后用于解码正文（§2.1）？
 6. **BOM**：解码后剥了 U+FEFF？（`CharsetDetector` 不剥。）

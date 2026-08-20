@@ -39,8 +39,15 @@
 
 **未覆盖（有意留白）**：Big5 繁体（`CharsetDetector` 支持但未造）、无 BOM UTF-16（有意不支持）、
 裸序号标题 `一、` / `1.`（Task 5 D.2.1，未裁决）、`第壹章` / `第 一 章`（已裁定不修）、
-英文长标题超 30 字（Task 5 D.2.3）。这些若要覆盖，建议单独一轮，
+英文长标题超 30 字（Task 5 D.2.3）、**卷标记 `第N集`（`8aa843f` 新增，构造语料里一个都没有——
+真卷标记与"`第二集团军…` 这类正文被误切"两侧都没有）**。这些若要覆盖，建议单独一轮，
 **不要混进主力样本影响章数的可预测性**。
+
+> **为什么「第N集」这条留白值得单独点出来**：它是本语料集**建成之后**才加进 `ChapterSplitter` 的模式，
+> 而且它带着一份**独享的 60 字额度**（见 `book-core-contracts.md` §3.2.1）。也就是说这 8 个文件既不能
+> 证明卷标记识别在真机上有效，也不能预警它的误切窗口。支撑它的全部实测来自**另一份**真实中文网文
+> 语料（43 条段首卷标记，识别 0 → 43，全书章数 371 → 414），那份语料**不在本仓库里**。要把它接进
+> 验收，得先造样本。
 
 ---
 
@@ -183,11 +190,13 @@
 | 抛出 | `BookTooLargeException` |
 | **屏幕上的整句原文**（逐字核对） | `无法打开《oversize》：《oversize.txt》有 33.0 MB，超过 InkSpace 单本 32.0 MB 的上限，无法打开。请先把它拆成几个较小的文件再导入。` |
 | 书名出现两次 | **是期望行为**，`openFailureMessage` 的 KDoc 明确写了"宁可重复" |
-| 点击到报错之间的延迟 | 会有可感延迟：`bookIdOf(file)`（SHA-256 全文流式读）在 `parser.parse` **之前**求值，会先读完 33 MiB。流式 64KiB 缓冲，不会 OOM（`AppNavigator.kt:181-192`） |
+| 点击到报错之间的延迟 | **无可感延迟。**`bookIdOf`（SHA-256 全文流式读）在 `parser.parse` **之后**求值（加固 **H-4**），33 MiB 的文件**不会**被白哈希一遍——`parse` 开头那道大小守卫先抛。哨兵：`anOversizedFileIsRejectedWithoutHashingIt`（`AppNavigator.open` 的 KDoc 与 `AppNavigatorTest` 里那条顺序哨兵）。**若观察到长延迟，说明顺序被改回去了**（`bookIdOf(file) to parser.parse(file)` 就是反的写法，那是 H-4 之前的形态） |
 | 之后 | 停在书架、`error` 文案常驻、**书架照常可用**，能接着打开好书 |
 
-> 裁决已把哈希移到大小守卫之后（加固 **H-4**：`bookIdOf` 的哈希应在先查大小之后），
-> 所以延迟可能已经消失。**验收时以实际观察为准，不要因为"没有延迟"就判为异常。**
+> **这一行早先写的是反的**（"会有可感延迟：`bookIdOf` 在 `parse` 之前"），并在表格下方用一条注
+> 说"裁决可能已经把它消掉了"。表格才是验收执行者逐行读的东西，所以现在直接写末态：顺序是
+> `sniff`（只读 4096 字节）→ `parse`（含 32MiB 守卫）→ `bookIdOf`（全量 SHA-256）。
+> 哨兵用**调用计数**而不是耗时来断言这件事，所以它不需要造 33MiB 文件也能红。
 
 ---
 
@@ -205,18 +214,21 @@
 | 大小守卫在 `readBytes()` 之前 | `oversize.txt` 报错，应用存活 | OOM 崩溃 |
 | 解析隔离（`runCatching`） | 坏书只影响自己 | 应用崩溃 / 书架不可用 |
 
-> ### ⚠️ 关于"塌成一条"这个说法（KDoc 不精确，会导致误判为第三个 bug）
+> ### ⚠️ 关于"塌成一条"这个说法（**已更正**，但旧材料里还在，会导致误判为第三个 bug）
 >
-> `ChapterSplitter.firstLineOf` 与 `ChapterSplitterTest` 的 KDoc 都写
-> 「目录塌成**一条** `第 1 节` 固定分节回退」。**对全长小说这个描述不准。**
+> `ChapterSplitter.firstLineOf` 与 `ChapterSplitterTest` 的 KDoc 曾写
+> 「目录塌成**一条** `第 1 节` 固定分节回退」。**对全长小说这个描述不准，源码里已经改掉了**——
+> 现在两处 KDoc 写的都是 **`ceil(段数 / 200)` 条**，并有一条测试
+> `the default fallback section size is 200 paragraphs` 把默认值 200 钉住。
+> （交叉参照：`book-core-contracts.md` §3.1 也标了"已更正"。）
 >
 > 回退实际产出 **`ceil(blocks / 200)`** 条（`fallbackParagraphsPerSection` 默认 200）。
 > `novel-inline-newline.txt` 有 1,824 块 → **10 条** `第 1 节`…`第 10 节`。
 > **"一条"只在全书块数 ≤ 200 时成立** —— 单元测试的 fixture 都只有几段，
 > **所以那里确实是一条，也正是小夹具从未暴露它的原因**。
 >
-> 验收时若照字面去找"一条"，看到 10 条可能误判成第三种独立故障。
-> 建议措辞改成"目录塌成一串无意义的 `第 N 节` 固定分节"。
+> **验收时若照旧材料去找"一条"，看到 10 条不是第三种独立故障**，就是本表上面那行写的
+> `firstLineOf` 守卫坏掉的正常症状。
 
 ---
 
@@ -258,8 +270,18 @@
 
 **`tools/selftest_port.py`：把 `ChapterSplitterTest.kt` 与 `TxtParserTest.kt` 里的断言
 逐条抄成 44 条断言喂给 Python 端口，全部通过（0 失败）。**
-包含全部 `KNOWN LIMITATION` 用例（硬折行误切三形态、标题不在首行则永不可见、长度守卫不再作用于整段）。
-端口若与已提交的 Kotlin 期望值不一致，这一步就会红。
+包含当时 `:book-core` 全部 `KNOWN LIMITATION` 用例（硬折行误切三形态、标题不在首行则永不可见、
+长度守卫不再作用于整段）。端口若与已提交的 Kotlin 期望值不一致，这一步就会红。
+
+> ⚠️ **"全部"是那一轮的全部，不是今天的全部。** `8aa843f` 之后 `ChapterSplitterTest` 多了一条
+> `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading`，
+> 而 **44 条自测里没有它**——Python 端口的 `isHeading` 也还没有卷标记模式与那份 60 字额度。
+> 后果有界但真实：端口对**不含 `第N集` 的**语料仍然与 Kotlin 一致（§2 的章数因此照旧可信，
+> 主力样本里没有卷标记），但**不能**再说"两套独立实现覆盖了全部已知边界"。
+> 端口本身只存在于 scratchpad（见本文开头那条可复现性缺口），所以这条缺口**只能在重建端口时补**：
+> 重建时请把卷标记那条模式与 `MAX_VOLUME_HEADING_LENGTH` 一并写进去，自测数会从 44 上去。
+> （`:book-core` 之外还有第四条 `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and
+> JPEG for text`，那条属于 `looksLikeText`，由 `renamed.jpg.txt` 在 §2.5 覆盖，不在这 44 条里。）
 
 ```
 $ python3 tools/selftest_port.py
