@@ -21,7 +21,25 @@ Task 10 期间在物理头显上曾有 5 条 instrumented 失败，根因是**�
 子树永远排不上；互证是不依赖 `TextLayoutResult` 的那条在 `B3110` 上**通过**。
 当时实现者的处置是正确的：**没有擅自唤醒用户设备**，而是把"真机唤醒态验证仍待一次运行"写进已知边界。
 
-### 1.2 每一条 `pico-cli` 命令都必须显式带 `-d emulator-5554`
+### 1.2 每一条**指向设备**的 `pico-cli` 命令都必须显式带 `-d emulator-5554`
+
+> **标题里"指向设备"这四个字是承重的，别读成全称。** `pico-cli device list` **不接受** `-d`，
+> 带上会直接失败（实测）：
+>
+> ```
+> pico-cli device list -d emulator-5554   # → Error: Unknown option `-d`
+> pico-cli device list                    # → emulator-5554	device
+> ```
+>
+> 这不是任意例外，是结构性的：`device --help` 里其余子命令的说明都是"for the **preferred
+> current device**"，也就是它们**作用于一个已选定的目标**，所以需要 `-d` 来指定是哪一台；
+> 而 `list` 是**枚举器**——你跑它正是为了搞清楚接了什么，此刻还没有目标可指。
+>
+> 实测接受 `-d` 的（`--help` 里有 `-d/--device`）：`device info`、`app install`、`files ls`、
+> `capture screenshot`、`log`、`shell`。唯一实测**拒绝**的是 `device list`。
+>
+> 顺带一个后果：§1.2 末尾那条安全前置检查（开工前确认物理头显未接入）**只能**用
+> `device list`，而它恰好是唯一不能带 `-d` 的命令。两件事不矛盾，但容易记反。
 
 宿主机上有**两台**模拟器：
 
@@ -49,14 +67,16 @@ pico-cli shell -d emulator-5554 "getprop ro.product.model"   # → swan_arm64
 **只有 `-d/--device` 真正生效。** `--help` 里写的 `overrides PICO_CLI_DEVICE` 属于文档与实现不符。
 
 **风险**：一旦物理头显接入，它同为 PICO 系设备，自动选择会在两台 PICO 设备之间产生歧义，
-而 `ANDROID_SERIAL` 提供**零保护**。所以：开工前先 `pico-cli device list` 确认物理头显未接入，
-且每条命令都带 `-d emulator-5554`。
+而 `ANDROID_SERIAL` 提供**零保护**。所以：开工前先 `pico-cli device list`（**不带 `-d`**，见本节开头）
+确认物理头显未接入，此后每条**指向设备**的命令都带 `-d emulator-5554`。
 
 > **一个真实的分叉，不要记错**：Gradle 的 `connectedDebugAndroidTest` 走 **AGP/ddmlib**，
 > `ANDROID_SERIAL` 对它**是**生效的（Task 10 就是这么把 instrumented 定向到模拟器的）。
 > 所以"这个变量有用过"和"它保护不了 pico-cli 命令"同时成立。**不要因为它对 Gradle 有效就以为它能兜底。**
 
-注：`pico-cli device list` 本身**不接受** `-d`（它就是用来枚举的）。
+注：`device list` 不接受 `-d` 这件事、以及它为什么不是任意例外，见**本节开头**的引用块——
+那里有实测的报错原文与 `-d` 的接受清单。（这条注记原先孤零零挂在节尾，而节标题写的是
+"每一条命令都必须带 `-d`"；按标题行事的人会漏掉它。2026-08-21 把例外并到规则旁边。）
 
 ### 1.3 恢复模拟器时不要删 AVD、bundle 或用户数据
 
