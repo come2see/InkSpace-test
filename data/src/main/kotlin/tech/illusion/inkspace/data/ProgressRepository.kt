@@ -138,7 +138,17 @@ class ProgressRepository(private val dao: ProgressDao) {
             //    窗口里 `record` 可以进来把待写值换成新值（`record` 不取 mutex）。无条件清空会
             //    把那次新值一起丢掉，下一次 flush 看到 null 直接 return，用户最后翻的几页永久
             //    不落盘。由 `a record arriving while flush is in flight survives to the next flush`
-            //    钉住，并已实测：改成 `pending.set(null)`，恰好只有那一条转红。
+            //    钉住。实测（本轮复算）：改成 `pending.set(null)` 的红集是**三条**——
+            //    `a record arriving while flush is in flight survives to the next flush`
+            //    （`expected:<[(5, 0), (6, 12)]> but was:<[(5, 0)]>`）、
+            //    `a flush waiting for the lock reads pending at acquisition time`（同样的期望值）、
+            //    以及 `no concurrent record is lost by the compare and clear -- statistical
+            //    stress net`（920/2000 轮）。
+            //
+            //    ⚠️ **这里早先写的是"恰好只有那一条转红"，那句话已被证伪。** 它写于 548c2b4，
+            //    而后两条用例是 7d36143 / cc9ecc8 才加的，这个排他量词从未重算。结论（本条件
+            //    承重）不受影响、证据反而更强；假的只有"恰好只有一条"。**引用变异结果时写红集、
+            //    不要写排他量词**——别人加一条测试就会让它静默变成假话，而没有任何机制会让它变红。
             //
             // 2. **`if (pending == snapshot) pending = null` 这个写法本身有第二个竞态**，与上面
             //    "读快照要在锁内"那条**互相独立**：它是一次读—改—写，`record` 可以正好插在
@@ -165,8 +175,21 @@ class ProgressRepository(private val dao: ProgressDao) {
             // 唯一稳定复现的结论是"锁内读 + CAS = 0，缺任一条不为 0"。
             //
             // 回归网：竞态 2 由 `no concurrent record is lost by the compare and clear
-            // -- statistical stress net` 做**统计性**回归（有界压力，实测把 CAS 改回非原子
-            // 清空则 8/8 次运行转红）。它不是确定性哨兵，单核 runner 上可能假绿。
+            // -- statistical stress net` 做**统计性**回归（有界压力，2000 轮）。
+            //
+            // ⚠️ **别把它的绿当成"原子性还在"的证明——它对这一项的余量薄到近乎没有。** 只回退
+            // 原子性、保留引用相等（`if (pending.get() === snapshot) pending.set(null)`）时，
+            // 本机（12 核，测时 load average ≈ 235）本轮实测 **14 次运行里只有 1 次转红，
+            // 且那次只命中 1 轮 / 2000**；复审在另一台机器上是 8 次里 2 次红、每次 1 轮 / 2000。
+            // 也就是说这个变异在本机**多数运行是假绿的**（这比"单核 runner 上可能假绿"严重得多；
+            // 那条用例 KDoc 记着"机器越忙、命中越少"的相关性，本次的高负载与它一致，但同样
+            // 只是相关性）。
+            // 它真正守得住的是修复前的**原版写法整体**（结构相等 + 非原子，命中率约 86%）；
+            // 完整的灵敏度分析与免责说明见那条用例自己的 KDoc。
+            //
+            // （早先这里写的"实测把 CAS 改回非原子清空则 8/8 次运行转红"已不复现，别照它推理：
+            // 那个比例既对不上原版写法的实测区间，也远高于只回退原子性时的实际命中率。）
+            //
             // 竞态 1 的确定性哨兵是 `a flush waiting for the lock reads pending at
             // acquisition time`。详见 task-9-report.md。
             pending.compareAndSet(snapshot, null)

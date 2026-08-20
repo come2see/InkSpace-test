@@ -111,6 +111,9 @@ data class AppState(
  * 三类——否则"这本书刚被删掉"会被报成"它看起来不是纯文本文件"，那正是 spec 第 5 章要禁止的。
  * 完整论证（含"为什么分类在 `sniff` 之后"）见 [open] 与 [whyItCannotBeOpened]。
  *
+ * 还有**第四类**在 `sniff` 放行之后才判得出来：`parse` 解完一个块都没有（只含空白字符的文件），
+ * 报 [BlankBookFileException]。见 [open] 的 KDoc"第三个问题：解得开 ≠ 读得到字"。
+ *
  * @param parseDispatcher 解析跑在这里。`TxtParser.parse` 会一次性读全文并切段，
  *   32MiB 的上限意味着它可能占用秒级 CPU，绝不能在 Main 上跑。
  * @param bookIdOf 书的身份。默认是**文件内容哈希**，不是路径——同一本书换个文件名仍是同一本，
@@ -178,6 +181,22 @@ class AppNavigator(
      *    刻意让 [File] 只当"名字 + 身份"用、完全不碰磁盘（见那个类的 KDoc）。实测：先写成前置
      *    闸时，那 6 条时序用例全部变红。
      *
+     * **第三个问题：解得开 ≠ 读得到字。** `sniff` 判"收不收"、[whyItCannotBeOpened] 判"拒收了
+     * 该怎么说"，两者都不回答"解出来还剩不剩内容"。`TxtParser.splitParagraphs` 会滤掉空白段落，
+     * 于是一个只含空白字符的 `.txt`（`printf '\n\n\n' > x.txt`，3 字节）把**两道闸全过**：
+     * `sniff` 返回 `true`（字节构成上无可指责）、`length() != 0`（确实不是 0 字节），而 `parse`
+     * 返回一本 **0 块 0 章**的书。实测它会一路开进阅读页：`ReaderViewModel` 的退化分支兜住不崩
+     * （`page=null`、翻页无动作），但用户看到的是一张白页、chrome 显示 `0/0 · 0%`、没有任何
+     * 解释——正是 [EmptyBookFileException] 声称要防的症状，只是经由一个"不是 0 字节"的文件到达
+     * （Task 12 里随手可造：只有空行的文件、被截断的 `adb push`、内容被清空但文件还在）。
+     * 所以这里在 `parse` **之后**补一道 `book.blocks.isEmpty()`，报 [BlankBookFileException]。
+     *
+     * 放在 navigator 而不是 `sniff` / parser，理由与上面第 1 点同构：`sniff` 只看前 4096 字节、
+     * 并且仍是**唯一**决定"收不收"的闸；"整份解出来还剩不剩内容"只有拿到 `parse` 的产物才知道，
+     * 而本方法是唯一同时握着这两样的地方。**这不是给 `sniff` 加判据**——那件事
+     * `TxtParser.looksLikeText` 已两次裁掉（要拿"正常的书打不开"这类假阴性去换），方向更糟。
+     * 哨兵：`aWhitespaceOnlyFileIsRejectedInsteadOfOpeningABlankPage`。
+     *
      * @see whyItCannotBeOpened 关于残余耦合的说明在那里。
      *
      * **已知代价（不修）**：`sniff` 挡不住 ASCII 密集的容器格式——真 JPEG 的头部 NUL 比例实测
@@ -185,6 +204,18 @@ class AppNavigator(
      * 已裁定"只记录、不升级判据"的已知边界（升级判据要拿 GBK/Big5 短片段的假阴性去换，
      * 方向更糟），由 `KNOWN LIMITATION - an ASCII dense binary renamed to txt still opens as a
      * book` 钉成可执行文档。
+     *
+     * ### ⚠️ 打开失败会丢掉**当前已打开的那本书**（今天无害，M2 会变成回归）
+     *
+     * 第 ② 步之前就已经把状态设成了 `AppState(opening = …)`，所以失败时落到的是
+     * `AppState(error = …)`、`reader == null`——用户不是"留在刚才那本书上"，而是被送回书架。
+     * 今天走不到：本方法的唯一调用点在 `AppRoot` 的 `state.reader == null` 分支里，进来时
+     * `reader` 本来就是 null。**但 M2 一加"阅读中直接跳到另一本"，它立刻变成一条真实的回归**
+     * ——那正是第 ① 步那次预 flush 预留的场景（见类 KDoc"前向护栏"），两处前瞻性注释必须一起读。
+     *
+     * 本轮**只记录、不改**：当前 [AppState] 的三个字段是互斥的，表达不了"停在阅读页上同时显示
+     * 一条打开失败"，所以"保住旧书"这件事需要先动状态形状。谁将来加那个入口，请同时决定
+     * 失败语义（保住 `reader`，还是明确接受退回书架）。
      *
      * **[bookIdOf] 必须在 `parse` 之后**，因为它对**整个文件**做 SHA-256，而 `parse` 开头那道
      * 32MiB 守卫是唯一会拒收大文件的地方。反过来（本方法早先就是反的）意味着一个 33MiB 的文件
@@ -198,12 +229,14 @@ class AppNavigator(
         _state.value = AppState(opening = file.nameWithoutExtension)
 
         // ② 解析隔离。runCatching 里全是非 suspend 调用，所以它不会吞掉 CancellationException。
-        //    三件事的顺序见本方法 KDoc，别重排：
-        //    sniff（判能不能开，只读 4096 字节）→ parse（含 32MiB 守卫）→ bookIdOf（全量 SHA-256）。
+        //    四件事的顺序见本方法 KDoc，别重排：sniff（判能不能开，只读 4096 字节）→
+        //    parse（含 32MiB 守卫）→ 空内容判据 → bookIdOf（全量 SHA-256）。
         val loaded = withContext(parseDispatcher) {
             runCatching {
                 if (!parser.sniff(file)) throw whyItCannotBeOpened(file)
                 val book = parser.parse(file)
+                // 判据在 bookIdOf 之前：拒收的文件不该白算一次全量 SHA-256（同 32MiB 守卫的理由）。
+                if (book.blocks.isEmpty()) throw BlankBookFileException(file.name)
                 bookIdOf(file) to book
             }
         }
@@ -232,6 +265,10 @@ class AppNavigator(
     /**
      * `sniff` 已经说了"不收"，本函数只回答"**为什么**不收"——把那个 `Boolean` 补回成 spec 第 5 章
      * 要求的分类。理由与"为什么放在 `sniff` 之后"见 [open] 的 KDoc。
+     *
+     * 注意本函数只处理"`sniff` 拒收"这一支。`sniff` **放行**之后仍可能解出一本 0 块的书
+     * （只含空白字符的文件），那是 [BlankBookFileException] 的事，判据在 [open] 里 `parse`
+     * 之后——它不能放到这里，因为这里还没有 `parse` 的产物。
      *
      * ### 每个分支都是关于这个文件的**独立为真**的事实，不是对 `sniff` 判据的镜像
      *
@@ -301,9 +338,14 @@ class BookFileMissingException(
  * "内容不像文本"是**两件不同的事**：0 字节的 `.txt` 是一个**没有内容**的文本文件，
  * 不是"内容不像文字"。
  *
- * 这一类还挡住一个只在 app 侧存在的坑：`TxtParser.parse` 对空文件**不抛**（`readBytes()`
+ * 这一类顺带挡住一个只在 app 侧存在的坑：`TxtParser.parse` 对空文件**不抛**（`readBytes()`
  * 得到空数组 → 空文本 → `blocks` 为空列表），所以若把空文件放过这道闸，它会变成一本 0 块的
  * 书一路开进阅读页（`ReaderViewModel` 有退化分支兜着、不崩，但用户看到一页空白且没有任何解释）。
+ *
+ * ⚠️ **但 `length() == 0L` 只覆盖那个症状的一部分，别把它当成"白页"的防线。** 那道防线是
+ * [BlankBookFileException]：只含空白字符的文件不是 0 字节，从这里过得去，却同样解成 0 块的书。
+ * 本类的判据与文案都严格限定在"真的是 0 字节"上——它**不能**被拿去复用，否则会对一个 11 字节
+ * 的文件声称"0 字节"，那是假话。
  */
 class EmptyBookFileException(
     /** 出问题的文件名（不含路径）。不进 [message]，理由见 [BookFileMissingException]。 */
@@ -311,12 +353,31 @@ class EmptyBookFileException(
 ) : IOException("这个文件是空的（0 字节），没有内容可读。")
 
 /**
+ * 文件不空、`sniff` 也认它是文本，但**解出来一个块都没有**（例如整个文件只有空行与空格）。
+ *
+ * 与 [BookFileMissingException]、[EmptyBookFileException] 同族（定义在 `:app` 的理由见前者）。
+ * 单独成一类而不复用 [EmptyBookFileException]：那一类的文案会对一个 11 字节的文件声称
+ * "0 字节"，那是**假话**；两者的判据也确实不同——一个问"文件有没有字节"，一个问
+ * "解出来有没有字"。
+ *
+ * 为什么这道闸在 [AppNavigator.open] 而不在 `sniff` 或 `TxtParser`，见 `open` 的 KDoc
+ * （"第三个问题：解得开 ≠ 读得到字"）。
+ *
+ * [message] 里刻意不带文件名，理由同 [BookFileMissingException]。
+ */
+class BlankBookFileException(
+    /** 出问题的文件名（不含路径）。不进 [message]，理由见 [BookFileMissingException]。 */
+    val fileName: String,
+) : IOException("这个文件里没有可读的文字，它可能只包含空格和换行。")
+
+/**
  * 打开失败时给用户的一句话。
  *
  * 统一带上"无法打开《书名》"的前缀，即使 `cause.message` 自己也提到了文件名
  * （`BookTooLargeException` 就是这样，于是书名会出现两次）。宁可重复：换成"有 message 就
  * 原样显示"的话，[UnsupportedBookFormatException]、[BookFileMissingException]、
- * [EmptyBookFileException] 这三类**刻意不带文件名**的消息就完全看不出是哪本书——
+ * [EmptyBookFileException]、[BlankBookFileException] 这四类**刻意不带文件名**的消息
+ * 就完全看不出是哪本书——
  * 而书架上一次能看到好几本，"这个文件是空的"单独一句话没有指向。
  *
  * ⚠️ **早先这里举的例子是 `FileNotFoundException`（"这类只带路径的消息看不出是哪本书"）。

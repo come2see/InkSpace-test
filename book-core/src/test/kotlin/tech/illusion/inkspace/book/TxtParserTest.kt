@@ -363,8 +363,12 @@ class TxtParserTest {
     }
 
     /**
-     * 只有 BOM、没有正文的 2 字节文件是合法的空 UTF-16 文本文件，应放行。这个分支**可达**：
-     * `FF FE` 两字节文件的 `length() != 0`，过得了 `sniff` 的空文件门。
+     * 只有 BOM、没有正文的 2 字节文件，就这几个字节而言字节构成无可指责，本判据放行。
+     * 这个分支**可达**：`FF FE` 两字节文件的 `length() != 0`，过得了 `sniff` 的空文件门。
+     *
+     * ⚠️ **别把"放行"读成"它是一个合法的空 UTF-16 文本文件"**（[looksLikeText] 的 KDoc 里
+     * 早先就是这么写的，已改）。下游解不成空文本，见下一条
+     * `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book`。
      */
     @Test
     fun `looksLikeText accepts a file that is nothing but a UTF-16 BOM`() {
@@ -372,6 +376,62 @@ class TxtParserTest {
         assertTrue(looksLikeText(utf16BeBom))
         // 奇数尾字节凑不满一个码元，被忽略，同样只剩"只有 BOM"的情形。
         assertTrue(looksLikeText(utf16LeBom + byteArrayOf(0x41)))
+    }
+
+    /**
+     * **已知局限，不是期望行为。** 上一条放行的那 2 个字节，到了解码链上并不是"空文本"：
+     * juniversalchardet 需要多于一个裸 BOM 才判得出 UTF-16，于是 `detect` 报
+     * `windows-1252`，`parse` 里的 `removePrefix("﻿")` 从不生效，两个 BOM 字节被当正文
+     * 解成 `U+00FF U+00FE`——一本 **1 块**的乱码书。
+     *
+     * 它也**不会**被 `AppNavigator` 那道 `blocks.isEmpty()` 闸门挡住（块数是 1 而不是 0），
+     * 所以用户确实能打开它、看到一页乱码。合并前那轮**刻意不修**：修它要动探测/解码链
+     * （例如"裸 BOM 直接当 UTF-16 处理"），风险大于收益，而这类文件在真实语料里没有出现过。
+     *
+     * 这条钉住的是**现状**：谁将来修好了它，这里会变红——那时请连同这段注释一起改，
+     * 而不是把断言放宽。
+     */
+    @Test
+    fun `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake book`() {
+        val file = temp.newFile("just-a-bom.txt")
+        file.writeBytes(utf16LeBom)
+
+        assertTrue("这个文件当前过得了 sniff", parser.sniff(file))
+        assertEquals("windows-1252", CharsetDetector.detect(utf16LeBom).name())
+
+        val book = parser.parse(file)
+        assertEquals("不是空书，而是一本 1 块的乱码书", 1, book.blocks.size)
+        assertEquals("ÿþ", book.blocks[0].text)
+    }
+
+    /**
+     * **已知局限，不是期望行为：sniff 与探测器在 UTF-32 这一档上不对齐。**
+     *
+     * [looksLikeText] 的 KDoc 早先声称"sniff 放行的范围与探测器解得开的范围**严格对齐**"。
+     * 带 BOM 的 UTF-32 是反例：`CharsetDetector` 认得它、`parse` 解得对，而 sniff 拒收，
+     * 于是 `AppNavigator` 给用户的理由是**假的**（"它看起来不是纯文本文件"）。
+     *
+     * 机制：`hasUtf16Bom` 只看前两个字节 `FF FE`，而 UTF-32LE 的 BOM 是 `FF FE 00 00`，
+     * 码元循环因此从 `00 00` 那半个 BOM 开始数，NUL 码元占比 0.6 ⇒ 判二进制。
+     *
+     * **无 BOM** 的 UTF-32 不属于这条：那时 `detect` 回落 `UTF-8`、解出来本来就是乱码，
+     * sniff 的 `false` 与探测器的能力一致。最后两个断言把这个区别一起钉住，避免有人
+     * 照着"UTF-32 都能解"的错印象去改判据。
+     */
+    @Test
+    fun `KNOWN LIMITATION - sniff rejects BOM-marked UTF-32 that the detector decodes fine`() {
+        val utf32LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x00)
+        val bodyLe = "AB".toByteArray(Charset.forName("UTF-32LE"))
+        val file = temp.newFile("utf32.txt").apply { writeBytes(utf32LeBom + bodyLe) }
+
+        assertEquals("sniff 当前拒收它", false, parser.sniff(file))
+        // 但探测器认得、parse 解得对——这就是不对齐。
+        assertEquals("UTF-32LE", CharsetDetector.detect(utf32LeBom + bodyLe).name())
+        assertEquals("AB", parser.parse(file).blocks.single().text)
+
+        // 对照：无 BOM 的 UTF-32 两边都读不懂，那里是"对齐"的。
+        assertEquals(false, looksLikeText(bodyLe))
+        assertEquals("UTF-8", CharsetDetector.detect(bodyLe).name())
     }
 
     /**

@@ -554,6 +554,64 @@ class AppNavigatorTest {
     }
 
     /**
+     * **内容判据哨兵：解得开 ≠ 读得到字。**
+     *
+     * 这是上面两条空/缺失分类**漏掉的那个洞**，形状是"两个各自正确的判据合起来留了空隙"：
+     * `sniff` 说"这是文本"（字节构成上无可指责）、`length() != 0` 说"非空"（确实不是 0 字节），
+     * 而 `TxtParser.splitParagraphs` 会滤掉空白段落，于是只含空白字符的文件解出来是一本
+     * **0 块 0 章**的书。实测（`printf '\n\n\n'`，3 字节；空格+制表符 11 字节同理）：
+     * `sniff=true`、`blocks=0`、`chapters=0`，两道闸全过，一路开进阅读页。到了那里
+     * `ReaderViewModel` 的退化分支兜住不崩（`page=null`、翻页无动作），但用户看到的是
+     * 一张白页、chrome 显示 `0/0 · 0%`、点击无反应、**没有任何解释**——正是
+     * [EmptyBookFileException] 声称要防的症状，只是经由一个"不是 0 字节"的文件到达。
+     * Task 12 里随手可造：只有空行的文件、被截断的 `adb push`、内容被清空但文件还在。
+     *
+     * 判据因此放在 `parse` **之后**（`book.blocks.isEmpty()`），而不是给 `sniff` 加条件：
+     * "整份解出来还剩不剩内容"是第三个问题，只有 `open` 同时握着 `sniff` 的裁定与 `parse`
+     * 的产物。完整论证见 [AppNavigator.open] 的 KDoc"第三个问题"那一段；**不要**顺手把它
+     * 挪进 `looksLikeText`——那条判据已两次裁定"只记录、不升级"。
+     *
+     * 也**不复用** [EmptyBookFileException]：它的文案会对一个 11 字节的文件声称"0 字节"，
+     * 那是假话。下面那条 `不能说它是 0 字节` 的断言就是钉这件事的。
+     *
+     * 变异对照：删掉 `open` 里 `if (book.blocks.isEmpty()) throw BlankBookFileException(...)`
+     * 那一行，本条变红（第一个断言，"只含空白的文件不得进入阅读页"）。
+     */
+    @Test
+    fun aWhitespaceOnlyFileIsRejectedInsteadOfOpeningABlankPage() = runTest {
+        val blank = tmp.newFile("只有空行.txt")
+        blank.writeBytes("\n\n   \t\n\n".toByteArray())
+        assertTrue("夹具前提：不是 0 字节，走的不是空文件那道闸", blank.length() > 0L)
+        assertTrue(
+            "夹具前提：sniff 放它过去——这个洞的存在正是本条的理由",
+            TxtParser().sniff(blank),
+        )
+
+        val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
+        nav.open(blank)
+
+        assertNull("只含空白的文件不得进入阅读页", nav.state.value.reader)
+        assertNull("失败后 opening 必须清掉", nav.state.value.opening)
+        val shown = nav.state.value.error
+        assertNotNull(shown)
+        assertFalse(
+            "它不是\"格式不支持\"那一类——sniff 认它是文本。实际是：$shown",
+            shown!!.contains("不是纯文本文件"),
+        )
+        assertFalse(
+            "更不能说它是 0 字节：文件有 ${blank.length()} 字节，那会是假话。实际是：$shown",
+            shown.contains("0 字节"),
+        )
+        assertEquals(
+            "错因必须分类成\"没有可读的文字\"",
+            "无法打开《只有空行》：这个文件里没有可读的文字，它可能只包含空格和换行。",
+            shown,
+        )
+        assertTrue("不该走到构造 ViewModel 那一步，实际事件：$eventLog", eventLog.isEmpty())
+        assertEquals("也不该被哈希——判据在 bookIdOf 之前", emptyList<String>(), hashedFiles)
+    }
+
+    /**
      * **耦合哨兵：钉住"[AppNavigator.open] 复制了 `sniff` 的前置条件"这件事本身。**
      *
      * `whyItCannotBeOpened` 重新求值 `isFile` 与 `length() == 0L`——那正是 `TxtParser.sniff`

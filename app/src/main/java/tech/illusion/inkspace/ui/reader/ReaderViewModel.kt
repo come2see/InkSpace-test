@@ -278,8 +278,22 @@ class ReaderViewModel(
 
         if (isDegenerate(fresh) && !hasRenderableText(range)) {
             // 成因 1：这一章本身排不出任何一行（例如整章只有一张 ImageBlock）。重排救不了它，
-            // 按"空章"处理：先往后找，找不到再往前找。两边都找不到就保持原状。
-            if (!moveToChapter(idx + 1, atEnd = false)) moveToChapter(idx - 1, atEnd = true)
+            // 按"空章"处理：先往后找，找不到再往前找。
+            if (moveToChapter(idx + 1, atEnd = false)) return
+            if (moveToChapter(idx - 1, atEnd = true)) return
+            // 两个方向都失败（全书都排不出内容）：**必须仍然提交本次的章号与页列表**，
+            // 早先这里是直接 `return`，于是 [chapterIndex] 与 [pages] 停在上一次的值上，
+            // 而 [anchor] 已经指向 `idx` 这一章——一份"上一章的页列表 + 这一章的锚点"的
+            // 错配状态，下一次 [nextPage] 会拿它去索引那个陈旧列表。
+            //
+            // M1 里这条路径不可达（`TxtParser` 滤掉空段落，所以非空的书没有空章；而两个方向
+            // 都失败意味着**全书没有一个可排文本的块**）。但"不可达"正是当初论证保留
+            // `coerceAtLeast(0)` 的同一个理由，而 M2 的 EPUB 会重新打开这个场景。
+            // 提交是安全的：`fresh` 退化 ⇒ [currentPageIndex] 返回 null ⇒ [publish] 走
+            // (2a) 分支，既不归一化也不 record，只把 page 置空、章名与百分比按 [anchor] 更新。
+            chapterIndex = idx
+            pages = fresh
+            publish()
             return
         }
 

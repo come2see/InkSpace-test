@@ -222,7 +222,26 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
  *
  *   以 **BOM** 而不是启发式作为切换开关是有意的：`CharsetDetector` 恰好也只认带 BOM
  *   的 UTF-16（无 BOM 的一律回落 UTF-8，见其 KDoc 里那段"不猜"的论证）。两者用同一个
- *   开关，sniff 放行的范围就与探测器解得开的范围严格对齐，不会各自漂移。
+ *   开关，sniff 放行的范围就与探测器解得开的范围**在 UTF-16 这一档上对齐**，不会各自漂移。
+ *
+ *   ⚠️ **"对齐"只到 UTF-16 这一档，早先写的"严格对齐"已被实测推翻——UTF-32 是已知的
+ *   不对齐方向（探测器认得、sniff 拒收）。** 合并前那轮对编译后的 `book-core` 跑 JVM 探针：
+ *   `FF FE 00 00` + UTF-32LE 正文（12 字节）得到 `looksLikeText=false` / `sniff=false`，而
+ *   `CharsetDetector.detect` 正确返回 `UTF-32LE`、`TxtParser.parse` 也解出了内容正确的一块。
+ *   机制是 [hasUtf16Bom] 只看前两个字节 `FF FE`，而 UTF-32LE 的 BOM 是 `FF FE 00 00`，
+ *   于是码元循环从 `00 00` 那半个 BOM 开始数，NUL 码元占比 0.6 ⇒ 判二进制。后果是 sniff
+ *   拒掉了探测器读得懂的文件，而用户看到的理由是**假的**："它看起来不是纯文本文件"。
+ *   由 `KNOWN LIMITATION - sniff rejects BOM-marked UTF-32 that the detector decodes fine`
+ *   钉住。
+ *
+ *   **无 BOM 的 UTF-32 不算这一条**：实测 `"AB".getBytes("UTF-32LE")` 的 `detect` 回落
+ *   `UTF-8`、解出来是 `A` + 三个 NUL 的乱码块，所以那里 sniff 的 `false` 与探测器的能力
+ *   仍然一致。（上游复审把这两种情形并成了一条"探测器正确返回 UTF-32LE"，那对无 BOM
+ *   的样本不成立，别照抄。）
+ *
+ *   **仍然不动判据。** 修它要么给 [hasUtf16Bom] 加 UTF-32 BOM 分支、要么按 32 位码元
+ *   再数一遍，而这一档编码本仓库连一个真实样本都没有——与下面"仍然不加新判据"同一个理由：
+ *   等 M2 的导入通道遇到真文件再谈。
  *
  * - **其余情况按字节统计**，与最初的判据一致。
  *
@@ -259,9 +278,18 @@ internal fun looksLikeText(head: ByteArray): Boolean {
     if (hasUtf16Bom(head)) {
         // BOM 之后的完整 16 位码元；奇数尾字节不足一个码元，忽略。
         val units = (head.size - 2) / 2
-        // 只有 BOM、没有正文：一个合法的空 UTF-16 文本文件，字节构成上无可指责，放行。
+        // 只有 BOM、没有正文：字节构成上无可指责，放行。
         // 注意这与 `TxtParser.sniff` 对 0 字节文件返回 false **不矛盾**：两者判据不同
         // （那里问"这个文件值得往下走吗"，这里问"这段字节像文本吗"），完整交代见 sniff 的 KDoc。
+        //
+        // ⚠️ **早先这里写的是"一个合法的空 UTF-16 文本文件"，那句话对下游不成立，别照它推理。**
+        // 本判据放行它没错（就这 2 个字节而言它确实像文本），但**下游解不成空文本**：
+        // juniversalchardet 要多于一个裸 BOM 才判得出 UTF-16，实测 `FF FE` 两字节的
+        // `CharsetDetector.detect` 返回 `windows-1252`，于是 `parse` 里那句 `removePrefix("﻿")`
+        // 从不生效，解出来是一本 1 块的乱码书（内容是 U+00FF U+00FE 两个字符）。也就是说
+        // 它既不是"空文本文件"，也不会被 `AppNavigator` 的 `blocks.isEmpty()` 闸门挡住。
+        // 这条已知边界由 `KNOWN LIMITATION - a bare UTF-16 BOM becomes a one block mojibake
+        // book` 钉住；修它要动探测/解码链，风险大于收益。
         if (units == 0) return true
         var nul = 0
         for (i in 0 until units) {

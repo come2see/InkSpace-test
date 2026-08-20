@@ -306,6 +306,12 @@ class ComposeLineBreaker(
     /**
      * 实测行高缓存。用并发 Map 而不是普通 HashMap：分页可能在后台协程里跑（换字号时不该卡主线程），
      * 而同一个 [ComposeLineBreaker] 会被主线程的 `textStyle` 同时访问。
+     *
+     * **它没有上界，这是明知的选择。** key 是整个 [Typography]，所以 M5 的外观面板里每换一档
+     * 字号/行距/字体就多一条，而条目只有一个 `Float`、且本对象随阅读页一起销毁——量级是几十条
+     * 浮点数，加淘汰策略的复杂度不值得。**但若将来 key 里进了连续量**（例如用户可拖动的行距滑杆、
+     * 或把视口宽度也并进 key），条目数就不再有"档位"这个天然上界，那时必须换成有界缓存
+     * （LRU 或"只保留当前 [Typography]"）。
      */
     private val measuredLineHeights = ConcurrentHashMap<Typography, Float>()
 

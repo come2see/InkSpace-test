@@ -255,6 +255,86 @@ class ReaderViewModelTest {
         assertEquals("第二章", vm.state.value.chapterTitle)
     }
 
+    /**
+     * **一本 0 块的书：不崩，但也什么都显示不出来。**
+     *
+     * 这是 [tech.illusion.inkspace.AppNavigator.open] 那道 `book.blocks.isEmpty()` 闸门**背后**的
+     * 行为，钉在这里当可执行文档：闸门挡住的是"用户看到一张无解释的白页"，而这条描述的是"如果挡不住，
+     * 状态机本身是什么表现"。两者不重复——闸门在 `:app` 的导航层，本条在状态机层。
+     *
+     * M1 里这条状态**当前不可达**（生产里 [ReaderViewModel] 只由 `AppNavigator.open` 构造，
+     * 而那里已经拒收 0 块的书）。留着它有两个理由：
+     *
+     * 1. `relayout` / `publish` / `nextPage` 的退化分支（`currentPageIndex() == null` 时
+     *    直接返回）是**真实存在的生产代码**，之前没有任何用例覆盖 `blocks` 为空这一种进入方式；
+     * 2. M2 的 EPUB 解析器完全可能产出 0 块的章甚至 0 块的书，那时这条会从"文档"变回"回归"。
+     *
+     * 断言的重点是**不崩 + 不假装有位置**：`page` 为 null（而不是一个空的 page 0）、
+     * 不 record（否则会把一个无意义的锚点写成阅读位置）。
+     */
+    @Test
+    fun aBookWithNoBlocksProducesNoPageAndRecordsNothing() = runTest {
+        val vm = vm(parsed(blocks = emptyList(), chapters = emptyList()))
+        vm.layout()
+        vm.restore()
+
+        val state = vm.state.value
+        assertNull("0 块的书排不出任何页，不得当作 page 0 展示", state.page)
+        assertEquals("", state.chapterTitle)
+        assertEquals(0, state.pageInChapter)
+        assertEquals(0, state.pagesInChapter)
+        assertEquals(0f, state.percent, 1e-6f)
+
+        // 翻页必须是无动作而不是崩溃或越界。
+        vm.nextPage()
+        vm.prevPage()
+        assertNull(vm.state.value.page)
+
+        repo.flush()
+        assertTrue("退化状态下不得把一个无意义的锚点写成阅读位置", dao.writes.isEmpty())
+    }
+
+    /**
+     * **两个方向都跳不动时，仍然要提交本次的章号与页列表。**
+     *
+     * `relayout` 早先在这条路径上直接 `return`，于是 `chapterIndex` / `pages` 停在上一次的值
+     * 上，而 `anchor` 已经指向 `chapterIndexOf` 刚解析出来的**另一章**——一份错配状态，
+     * 下一次 `nextPage()` 会去索引那个陈旧列表。
+     *
+     * 夹具：整本书没有一个可排文本的块（两章各一张 ImageBlock），锚点落在**第二章**。
+     * 于是 `moveToChapter(2)` 越界失败、`moveToChapter(0, atEnd = true)` 一路扫到边界也失败。
+     * 断言的重点是 `chapterTitle` —— 它是 `chapterIndex` 唯一的对外可观测量：修好之后是
+     * "第二章"（本次的 `idx`），修好之前是初始 `ReaderState()` 的空串（`publish` 从未发生）。
+     *
+     * M1 里这条路径**不可达**（`TxtParser` 会滤掉空段落，非空的书没有空章），所以这条既是
+     * 回归也是 M2 的前置文档。同时钉住"提交不等于 record"：退化列表下不得写进度。
+     */
+    @Test
+    fun aBookWhereNoChapterCanBeLaidOutStillCommitsTheChapterItResolvedTo() = runTest {
+        val book = parsed(
+            blocks = listOf(ImageBlock("cover"), ImageBlock("plate")),
+            chapters = listOf(Chapter("第一章", 0), Chapter("第二章", 1)),
+        )
+        val vm = vm(book)
+        dao.seeded = entity(Anchor(1, 0)) // 第二章
+        vm.layout()
+        vm.restore()
+
+        val state = vm.state.value
+        assertNull("排不出任何一行，page 必须为 null", state.page)
+        assertEquals("章号必须跟上本次解析到的那一章", "第二章", state.chapterTitle)
+        assertEquals(0, state.pageInChapter)
+
+        // 提交 ≠ record：退化列表不代表任何位置。
+        repo.flush()
+        assertTrue("退化状态下不得写进度", dao.writes.isEmpty())
+
+        // 翻页仍然是无动作，而不是去索引一个陈旧的页列表。
+        vm.nextPage()
+        vm.prevPage()
+        assertNull(vm.state.value.page)
+    }
+
     @Test
     fun aChapterThatCannotProduceAnyLineIsSkippedInBothDirections() = runTest {
         // 成因 1（内容退化）：第二章整章只有一张 ImageBlock。重排多少次结果都一样，
