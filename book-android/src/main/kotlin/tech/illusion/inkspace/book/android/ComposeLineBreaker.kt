@@ -37,21 +37,30 @@ import java.util.concurrent.ConcurrentHashMap
  * 3. `platformStyle = PlatformTextStyle(includeFontPadding = false)` —— **实测冗余，无哨兵**。
  *    删掉它 16 条用例全绿：`Trim.None` 已经把每一行都撑成设定的行高，字体 padding 不再影响行框。
  *    保留它只为在将来有人改动 `trim` 时不必同时想起这一条，**不要把它当成行高常量性的防线**。
- * 4. `lineBreak = LineBreak.Simple` —— **两半的结论不同，别当成一条**：
+ * 4. `lineBreak = LineBreak.Simple` —— **三种改法结论各不相同，别当成一条**：
  *
- *    - **改成别的策略是承重的。** 换成 `LineBreak.Paragraph`（balanced/strict）会唯一打红
- *      `renderedLinesMatchTheLineBoxSlices`——该用例的 fixture 含拉丁文与数字，balanced 断行在那里
+ *    - **改成 `LineBreak.Paragraph`（HighQuality/Strict）会唯一打红
+ *      `renderedLinesMatchTheLineBoxSlices`。** 该用例的 fixture 含拉丁文与数字，HighQuality 在那里
  *      给出与贪心不同的断点（实测：同一段拉丁文在 460px 宽下 `Simple` 给 `[20, 40, 58, …]`、
- *      `Paragraph` 给 `[16, 31, 50, …]`）。**这一条在前三轮曾被我记成"实测冗余"，那是当时的 fixture
- *      全是纯中文、走不到差异；fixture 补上段内 `\n` 与拉丁文之后它就变红了。**
- *    - **整条删掉仍然全绿**（16 条），因为分叉版把 `LineBreak` 的默认值解析成的恰好就是 `Simple`。
+ *      `Paragraph` 给 `[16, 31, 50, …]`）。**这一条在前三轮曾被记成"实测冗余"，那是当时的 fixture
+ *      全是纯中文、走不到差异；fixture 补上段内 `\n` 与拉丁文之后它才变红。**
+ *    - **改成 `LineBreak.Heading`（Balanced/Loose）实测仍然全绿**（复审跑的 `MUT-E3`，我本轮未复跑）。
+ *      注意这**不是**"没触发差异"：`Heading` 的断点确实与 `Simple` 不同（复审实测 w=320：
+ *      `Simple […, 30, 33, 39, 46, …]` vs `Heading […, 27, 33, 39, 44, …]`），只是那处差异碰巧不被
+ *      任何用例抓住。**所以"改成别的策略都会被抓住"是假的**——别据此以为这行有全面的护栏。
+ *    - **整条删掉仍然全绿**（16 条）。归因已被复审在源码层面验实，不只是"删掉后全绿"这个结果：
+ *      分叉版 `ParagraphStyle.kt:470` 写着
+ *      `if (style.lineBreak == LineBreak.Unspecified) LineBreak.Simple else style.lineBreak`，
+ *      设备探针也印证（在三种策略断点互不相同的 fixture 上，`Unspecified` 的 ends 与 `Simple` 逐位相同）。
  *      所以"显式写出来"这个动作本身仍无哨兵；写出来是为了把策略钉死，免得分叉版将来改默认值——
  *      那会是一次静默的全书重排。
  *
- *    附带说明"为什么分块测量不依赖贪心"：块之间已经用 `"\n\n"` 硬断行隔开，而 Android 的断行策略
- *    只在两个 `\n` 之间生效，所以"单独量一块"与"在整页里量同一块"本来就等价。这解释了为什么
- *    `renderedHeightEqualsPaginatorReservedHeight` 这类**按页测量**的用例抓不到策略变化，
- *    而**逐行文本对照**的那条抓得到。
+ *    **`MUT-E1` 变红的真实机制**（早先这里的解释归因偏了，现更正）：不是"块间用 `"\n\n"` 隔开所以
+ *    分块测量与整页测量等价"，而是**一页只装某个块的一个片段**——而 HighQuality 是**段落全局**的
+ *    优化，把片段单独重排的结果与在整块里排出来的那几行不同，于是逐行文本对不上。
+ *    而 `renderedHeightEqualsPaginatorReservedHeight` 这类**按页测量**的用例抓不到它，也**不是**因为
+ *    `"\n\n"`，只是因为**行数恰好没变**（复审探针：三种策略在两个 fixture 上 lineCount 分别为
+ *    23/23/23 与 27/27/27）。行数一样、字不一样，只有逐行文本对照看得见。
  *
  * ### 行高是常量，但**不等于** `fontSizePx * lineSpacingMultiplier`
  *
@@ -208,7 +217,8 @@ class ComposeLineBreaker(
      * 比走 helper 还少打字：
      *
      * ```
-     * // ⚠️ 反例：不会报错，但每页页底静默溢出（实测 900×600 下 7/7 页，量级 130~180px）
+     * // ⚠️ 反例：不会报错，但每页页底静默溢出（实测 900×600 这一配置：7/7 页各溢出 148px；
+     * //    具体像素数随视口/字号/块长而变）
      * val typography = Typography(24f, 1.8f, 0f, "system")
      * ```
      *

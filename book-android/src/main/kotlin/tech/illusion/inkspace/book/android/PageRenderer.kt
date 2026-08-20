@@ -129,9 +129,10 @@ fun ComposeLineBreaker.renderPage(
     typography: Typography,
 ): AnnotatedString {
     // 硬失败，不是警告。违约的后果是页底静默溢出（实测直接构造 Typography(24f, 1.8f, 0f, "system")
-    // 时每页都溢出，实测量级 130~180px，且不报任何错），所以必须在开发期就崩。
-    // 具体像素数随视口/字号/块长而变——我量到每页 148px、复审在它自己的配置上量到 176px 与 132px，
-    // 方向一致、数值不同，所以这里写范围而不是某一个数。
+    // 时每页都溢出，且不报任何错），所以必须在开发期就崩。
+    // 溢出多少**随视口/字号/块长而变**，不要记成一个固定数：900×600 那一配置实测均匀 148px/页，
+    // 复审在它自己的配置上量到 176px/页 与末页 132px。方向一致、数值不同——
+    // 这里只给样本，不给区间（早先写过的 "130~180px" 是围着 3 个样本取整，没有推导依据）。
     val expected = lineHeightPx(typography)
     val actual = typography.paragraphSpacingPx
     require(abs(actual - expected) < SPACING_TOLERANCE_PX) {
@@ -186,11 +187,19 @@ fun ComposeLineBreaker.renderPage(
  * 40 × 1.52 → 差 0.20                          → **放行**
  * ```
  *
- * 放行的后果是每个块边界差零点几像素，视觉上可忽略，因此**接受**。反过来把容差收紧到 0.05 会引入
- * 浮点噪声导致的误拒（`lineHeightPx` 是 `Float`），代价大于收益。
+ * 放行的后果是每个块边界差零点几像素，视觉上可忽略，因此**接受**。
  *
- * 容差两侧的行为由 `renderPageRejectsSpacingThatIsNotOneLineHeight` 钉住：`lineHeight - 0.6f`
- * （即 `24×1.8` 那一档的算术值）拦下，`lineHeight + 0.4f` 放行。
+ * 至于"为什么不收紧到 0.05"：**今天并没有浮点噪声要吸收**——
+ * [ComposeLineBreaker.withBlankLineParagraphSpacing] 是
+ * `typography.copy(paragraphSpacingPx = lineHeightPx(typography))`，同一个 `Float` 原样搬过去，
+ * 所以正确路径上 `abs(actual - expected)` 恒为 `0.0f`；收紧到 0.05 只会打红测试里那个故意的
+ * `+0.4f` 探针。这 0.5px 的余量是留给**将来**的：`Typography` 一旦经持久化往返（存成 double/字符串
+ * 再读回）或 dp↔px 单位换算传进来，就会出现今天不存在的尾差。**这是前瞻余量，不是对当前事实的断言。**
+ *
+ * 容差两侧的行为由 `renderPageRejectsSpacingThatIsNotOneLineHeight` 钉住：`lineHeight - 0.6f` 拦下、
+ * `lineHeight + 0.4f` 放行。那个 `-0.6f` 对应的是 **`48×1.8`**（用例里 `typography()` 的默认值，
+ * 实测行高 87.0，算术值 86.4，差 0.60）——与上面代码块第一行是同一档。
+ * `24×1.8` 是另一档（算术 43.2 / 实测 44.0 / 差 **0.80**），不要混。
  */
 private const val SPACING_TOLERANCE_PX = 0.5f
 
