@@ -1,5 +1,6 @@
 package tech.illusion.inkspace.ui.reader
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,7 +22,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
-import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -30,6 +30,7 @@ import tech.illusion.inkspace.book.android.ComposeLineBreaker
 import tech.illusion.inkspace.book.layout.Paginator
 import tech.illusion.inkspace.book.layout.Typography
 import tech.illusion.inkspace.book.layout.Viewport
+import tech.illusion.inkspace.ui.theme.LocalInkPaper
 
 /**
  * 阅读页容器：正文区 + 底部 chrome。
@@ -179,28 +180,49 @@ fun ReaderScreen(
 }
 
 /**
- * 底部 chrome：章节名 + 页码 + 全书百分比。
+ * 底部 chrome：章节名 + 页码 + 全书百分比。底色与正文区**同一个** `LocalInkPaper.background`。
  *
- * 这里**用**磨砂材质：chrome 是浮在纸上的一层原生控件，透出环境纹理是想要的效果；
- * 正文区则相反（见 [PageSurface]）。
+ * ### ⚠️ 这里早先写着"chrome **用**磨砂材质"，那条设计决定已被真机反馈推翻
+ *
+ * 原文：「chrome 是浮在纸上的一层原生控件，透出环境纹理是想要的效果；正文区则相反」。
+ * 用户在真机截图上给出的判决是**整块面板必须同一个颜色**——三段配色（顶栏磨砂灰 /
+ * 正文米色 / 底栏磨砂灰）在长文阅读里读作"面板被切成三块"，而不是"chrome 浮起"。
+ *
+ * ### 而且 `backgroundMaterial()` 同时是**底部直角**那个缺陷的唯一成因
+ *
+ * 这不是推测，是实测：`Modifier.backgroundMaterial()` 不走 Compose 的绘制，它在
+ * `placeWithLayer` 里设 `SpatialGraphicsLayerScope.backgroundMaterial`
+ * （见 SDK 的 `BackgroundMaterial.kt`），由合成器按该节点的**矩形边界**渲染一层材质。
+ * 那一层**逃出**了窗口容器的圆角裁剪，于是把容器本该圆的两个下角**盖成直角**。
+ *
+ * 反过来，`Modifier.background(...)` 是普通的 Compose 绘制，**会**被容器的圆角裁掉。
+ * 所以本函数改用 `background(paper.background)` 之后，四角圆角由容器统一给出，
+ * 我们**不需要**自己 `clip(RoundedCornerShape(r))`，也就不必去猜系统的圆角半径
+ * （`dumpsys window` 里那个 `SpaceWindowAttributes.cornerRadius` 是 `-1.0`，即"系统默认"，
+ * SDK 没有把它作为公开 token 暴露出来——硬编码一个 r 只会在系统改半径时留下一圈灰边）。
+ *
+ * 判别实验（模拟器 emulator-5554，2160x1280 窗口）：把三段配色换成整块同色、**不加任何
+ * clip**，四角即全部变圆；下角轮廓（y=1506→1538 时左边界 357→393）与上角
+ * （y=712→740 时 387→357）**逐点镜像**。
  */
 @Composable
 private fun ReaderChrome(state: ReaderState, modifier: Modifier = Modifier) {
+    val paper = LocalInkPaper.current
     Row(
         modifier = modifier
-            .backgroundMaterial()
+            .background(paper.background)
             .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = state.chapterTitle,
-            color = PicoTheme.colorScheme.labelPrimary,
+            color = paper.ink,
             style = PicoTheme.typography.bodyMedium,
         )
         Text(
             text = "${state.pageInChapter}/${state.pagesInChapter} · " +
                 "${(state.percent * 100).toInt()}%",
-            color = PicoTheme.colorScheme.labelSecondary,
+            color = paper.ink.copy(alpha = 0.62f),
             style = PicoTheme.typography.bodyMedium,
         )
     }

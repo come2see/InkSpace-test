@@ -1,8 +1,10 @@
 package tech.illusion.inkspace
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -26,6 +28,7 @@ import kotlinx.coroutines.launch
 import tech.illusion.inkspace.book.layout.Typography
 import tech.illusion.inkspace.ui.reader.ReaderScreen
 import tech.illusion.inkspace.ui.shelf.DevShelfScreen
+import tech.illusion.inkspace.ui.theme.LocalInkPaper
 
 /** 定时落盘周期。断电（摘下头显）最多丢这么长时间的阅读位置。 */
 private const val FlushIntervalMillis = 10_000L
@@ -68,6 +71,16 @@ fun AppRoot(modifier: Modifier = Modifier) {
  * （异常终止循环并向上传播），此后"待写值保留、下一次 flush 仍能落盘"这条性质就没有"下一次"
  * 可依。`ReaderScreen` 早先自带的那份定时器已由 Task 10 删除，避免两份同时跑。
  *
+ * ### ⚠️ 阅读器分支的那个 `Column` 必须自己画底色
+ *
+ * 顶栏那个 `Row` 早先**没有**画背景，于是露出的是**窗口容器自己的** `Material.Regular`
+ * （`AndroidManifest` 里 `pico.spatial.windowcontainer.materialbackground = 1`）。
+ * 那就是真机截图里"顶栏是灰的"的成因——不是我们画了灰色，而是我们**什么都没画**。
+ * 书架页至今仍是这个样子（整块灰、四角圆），那里是自洽的，所以不动它。
+ *
+ * `fillMaxSize()` 是承重的：底色要铺满整块面板，容器的圆角裁剪才有东西可裁。
+ * 不需要在这里 `clip(RoundedCornerShape(r))`——圆角由容器给，见 `ReaderChrome` 的 KDoc。
+ *
  * ### `ON_PAUSE` 不能替代"离开阅读器时 flush"
  *
  * 阅读器与书架是同一个 Activity 里的分支切换，返回书架时 Activity 一直是 resumed，
@@ -105,7 +118,7 @@ fun AppRoot(navigator: AppNavigator, modifier: Modifier = Modifier) {
         return
     }
 
-    Column(modifier = modifier) {
+    Column(modifier = modifier.fillMaxSize().background(LocalInkPaper.current.background)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.Start,
