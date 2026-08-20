@@ -42,41 +42,56 @@ data class AppState(
  * 做确定性回归（`AppNavigatorTest`）。`AppRoot` 只负责把 [state] 渲染出来。
  *
  * 把它从 composable 里抽出来不是为了分层美观：M1 验收标准第 6 条（"退出重进位置不丢"）的
- * 成败全在下面那条"换书前 flush"上，而 composable 里的时序在纯 JVM 下没法断言。
+ * 成败全在下面那些落盘时序上，而 composable 里的时序在纯 JVM 下没法断言。
  *
- * ### ⚠️ 换书之前必须 await 一次 flush —— 这是主机制
+ * ## ⚠️ 两条落盘路径，主次别记反了（这里写反过一次）
  *
- * `ProgressRepository` 的待写值**只有一格、不按 bookId 分桶**（它的契约第 3 条）。于是
- * `record(A, …)` 之后若不 flush 就 `record(B, …)`，A 的位置**永久丢失**——症状正是"退出重进
- * 位置不丢"反过来。而"离开阅读器"这个动作**不触发** `Activity.onPause`（阅读器与书架是同一个
- * Activity 里的分支切换），所以生命周期回调救不了它。
+ * 共同前提：`ProgressRepository` 的待写值**只有一格、不按 bookId 分桶**（它的契约第 3 条）。
+ * 于是 `record(A, …)` 之后若不 flush 就 `record(B, …)`，A 的位置**永久丢失**。而"离开阅读器"
+ * 这个动作**不触发** `Activity.onPause`（阅读器与书架是同一个 Activity 里的分支切换），
+ * 所以生命周期回调救不了它。
  *
- * [open] 因此在**构造下一本书的 [ReaderViewModel] 之前** `suspend` 等 `vm.flush()` 返回。
+ * ### 主机制 = [back] 的 flush + [gate] 的串行化
+ *
+ * 这是生产里**唯一实际发生**的换书路径，因为 `AppRoot` 只在 `state.reader == null` 的分支里
+ * 组合 `DevShelfScreen`，而 [open] 的唯一发起点就在那里：
+ *
+ * ```
+ * 读 A → 点"‹ 书架"（back() 清状态后 flush A）→ 书架 → 点 B（open(B) 在 gate 外排队）
+ * ```
+ *
+ * [back] 先把 [AppState.reader] 置空（UI 立刻响应），再 flush 上一本。若此时另一次 [open] 能
+ * 并发挤进来，它看到 `reader == null` 就会跳过自己那次 flush，于是新书的 [ReaderViewModel]
+ * 可能在旧书的 flush 取到快照**之前**就 record 上去——那一格待写值被覆盖，旧书位置丢失。
+ * `AppRoot` 里这两次导航是同一个作用域上两次独立的 `launch`，**确实**会在挂起点上交错，
+ * 不是纯理论；[gate] 让这个窗口按构造不存在。代价是解析期间第二次点击会排队
+ * （[AppState.opening] 就是为了让这件事在界面上看得见）。
+ *
+ * **哨兵两条**：
+ * - `leavingTheReaderThenOpeningAnotherBookFlushesFirst` —— **顺序**路径，逐字对应上面那条链，
+ *   而且**不依赖夹具的 delay**。这是验收第 6 条最贴切的一条。
+ * - `leavingTheReaderFlushesBeforeTheNextBookCanBeOpened` —— **并发** `back()` + `open(B)`，
+ *   钉 [gate]；去掉 [gate] 后事件序列翻转成 `[created:B, flushed:A]` 变红。**它依赖假 DAO 里
+ *   那段 `delay` 把窗口撑开**（delay 去掉后即使删了 [gate] 也全绿，实测），
+ *   见 `LoggingProgressDao` 的 KDoc。
+ *
+ * ### 前向护栏 = [open] 里那次预 flush（**当前 UI 走不到，但必须留着**）
+ *
+ * [open] 在**构造下一本书的 [ReaderViewModel] 之前** `suspend` 等 `vm.flush()` 返回。
  * 返回时前一本必已落盘：`flush` 的整个"读快照 → upsert → CAS 清空"都在它自己的 `withLock`
  * 内完成（见 `ProgressRepository.flush`）。
  *
- * **这条是确定性的，且有可执行哨兵**：
- * `switchingBooksFlushesTheFirstBookBeforeTheSecondViewModelIsConstructed`
- * 断言事件序列恰好是 `[flushed:A, created:B]`——删掉这次 flush、或把它挪到构造之后，都变红。
+ * **但它在当前 UI 下几乎是空转**：能让 [open] 看见非空 `reader` 的唯一时机是"点了 A、解析
+ * 还没完成时又点了 B"，而那时 A 的 [ReaderViewModel] 从未被 `ReaderScreen` 组合过、
+ * `restore()` 没跑过，那一格待写值必然是空的。
  *
- * `ReaderScreen` 的 `DisposableEffect` 那一路是**尽力而为的第二道**（它的 KDoc 说明了残余窗口），
- * 不能替代本条。
+ * **不要因此把它当冗余删掉。** M2 的书库页一旦提供"阅读器内直接跳到另一本"（侧栏、目录、
+ * 搜索结果），它**立刻变成主路径**，而它的失败是静默的。这是已知会到来的场景，不是 YAGNI。
+ * 哨兵：`switchingBooksFlushesTheFirstBookBeforeTheSecondViewModelIsConstructed`。
  *
- * ### ⚠️ [gate] 把两次导航串起来，理由是 [back] 先清状态后 flush
+ * ### 第三道：`ReaderScreen` 的 `DisposableEffect`
  *
- * [back] 先把 [reader] 置空（让 UI 立刻响应），再 flush 上一本。若此时另一次 [open] 能并发挤进来，
- * 它看到 `reader == null` 就会跳过自己那次 flush，于是新书的 [ReaderViewModel] 可能在旧书的
- * flush 取到快照**之前**就 record 上去——那一格待写值被覆盖，旧书位置丢失。
- *
- * **这个窗口在生产里很窄，但 [gate] 让它按构造不存在。** 窄是因为 B 的第一次 record 要等
- * `ReaderScreen` 组合出来、`LaunchedEffect { restore() }` 跑完，真实 Room 的 upsert 通常早就
- * 落完了；`AppRoot` 里 `back()` 与 `open()` 是同一个作用域上两次独立的 `launch`，所以它们**确实**
- * 会在挂起点上交错，不是纯理论。代价是解析期间第二次点击会排队（[opening] 就是为了让这件事
- * 在界面上看得见）。
- *
- * **有哨兵**：`leavingTheReaderFlushesBeforeTheNextBookCanBeOpened` —— 并发 `back()` + `open(B)`，
- * 去掉 [gate] 后事件序列翻转成 `[created:B, flushed:A]` 变红。**它依赖假 DAO 里那段 `delay` 把
- * 窗口撑开**（delay 去掉后即使删了 [gate] 这条也全绿，实测），见 `LoggingProgressDao` 的 KDoc。
+ * 尽力而为，且有残余窗口（它的 KDoc 说明了）。不能替代上面任何一条。
  *
  * ### 解析必须隔离
  *
@@ -111,9 +126,12 @@ class AppNavigator(
      *
      * 无论解析成功与否，那次 flush 都已经发生——把它放在解析**之前**而不是"成功之后、构造之前"，
      * 是因为"坏书打不开"和"上一本的位置该不该保住"是两件无关的事。
+     *
+     * 那次 flush 是**前向护栏**（当前 UI 走不到，M2 会让它变成主路径），不是主机制；
+     * 主机制是 [back] 那一路。见类 KDoc。
      */
     suspend fun open(file: File) = gate.withLock {
-        // ① 主机制：换书前 await 一次 flush。见类 KDoc。
+        // ① 前向护栏：换书前 await 一次 flush。当前 UI 走不到，M2 会让它变成主路径。见类 KDoc。
         _state.value.reader?.let { flushBestEffort(it.vm) }
 
         _state.value = AppState(opening = file.nameWithoutExtension)
@@ -130,10 +148,13 @@ class AppNavigator(
     }
 
     /**
-     * 回到书架，并把当前这本落盘。
+     * 回到书架，并把当前这本落盘。**这是 M1 验收第 6 条实际依赖的那次 flush。**
      *
      * 先清状态、后 flush：清状态是同步的，用户点"书架"立刻就走；flush 在 [gate] 内继续，
      * 下一次 [open] 排在它后面（见类 KDoc）。
+     *
+     * 哨兵：`leavingTheReaderThenOpeningAnotherBookFlushesFirst`（顺序）与
+     * `leavingTheReaderFlushesBeforeTheNextBookCanBeOpened`（并发，钉 [gate]）。
      */
     suspend fun back() = gate.withLock {
         val leaving = _state.value.reader ?: return@withLock
