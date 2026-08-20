@@ -95,7 +95,16 @@ import java.util.concurrent.ConcurrentHashMap
  * 1. **[Typography.paragraphSpacingPx] 必须等于 [lineHeightPx]，走 [withBlankLineParagraphSpacing] 取值。**
  *    [renderPage] 把每个块边界画成**恰好一个空行**，而 `Paginator` 按 `paragraphSpacingPx` 预留高度；
  *    只有"段间距 == 一个行高"时两者才逐像素相等（偏小 ⇒ 页底溢出，偏大 ⇒ 白扔空白，**两者本身都不
- *    报错**）。因此 [renderPage] 开头有一道 `require` 硬失败——违约在开发期就崩，不会留到真机。
+ *    报错**）。因此 [renderPage] 开头有一道 `require` 硬失败。
+ *
+ *    ⚠️ **但这道 `require` 的强度是有限的，早先这里写的"违约在开发期就崩"过强、已更正。**
+ *    它的容差是 0.5px，拦得住的是**整体性误用**——`paragraphSpacingPx` 停在 `0f`（仓库里所有
+ *    现存字面量用的值），差一整个行高（实测 44~87px）。而**亚像素错配约有一半会被放行**：
+ *    行高被平台向上取整到整像素，"算术值 vs 实测值"的差在 `[0, 1)` 上大致均匀分布，
+ *    `48×1.81 → 差 0.12`、`40×1.52 → 差 0.20` 都过得去（实测，见 [renderPage] 所在文件里
+ *    `SPACING_TOLERANCE_PX` 的 KDoc，那里有完整的数据与"放行后果可忽略、因此接受"的论证）。
+ *    所以正确说法是"**绕过 helper** 会在开发期崩"，不是"任何违约都会崩"。
+ *
  *    段首缩进则**做不到**，理由见 [renderPage] 的 KDoc「为什么不用 textIndent」一节。
  * 2. **传给 [breakLines] 的 `maxWidthPx` 与传给 `BasicText` 的宽度约束必须是同一个整数。**
  *    [safeMaxWidth] 对宽度做的是 `toInt()` **截断**：分页在 `floor(w)` 上断行，而渲染若拿到未截断的
@@ -156,11 +165,25 @@ class ComposeLineBreaker(
      *   契约要求的口径。误用 `visibleEnd = true` 会把 `\n` 从"上一行的末尾"挪到"下一行的开头"：
      *   不产生缝隙、不报错、铺满不变式照样成立，只表现为持久化锚点整体漂移一个字符。
      * - **不对返回值做 clamp。** 契约第 4 条（元素落在 `0..text.length`）由 androidTest 断言，而不是
-     *   在这里静默修正——clamp 会把"平台给了越界值"这种真问题压成"内容被静默丢一段"。渲染层
-     *   [renderPage] 自己做了安全 `substring`，所以越界不会导致崩溃。
+     *   在这里静默修正——clamp 会把"平台给了越界值"这种真问题压成"内容被静默丢一段"。
+     *
+     *   ⚠️ **"越界不会导致崩溃"这半句是外包出去的，依赖方向必须写清**：它成立**只因为**
+     *   [segmentText]（[renderPage] 的 helper）对 `substring` 的区间做了两次 `coerceIn`。
+     *   `Paginator` 不校验、会把越界 `end` 原样封进 `LineBox`（`PaginatorTest` 的
+     *   `a line breaker that returns out of bounds ends produces out of bounds line boxes` 钉住），
+     *   所以那层 clamp 是这条论证的**唯一**落点。它早先自称"没有哨兵、删掉 16 条全绿、防的是
+     *   将来"——按那句字面提示删掉，本处的论证就静默失效，症状是阅读页
+     *   `StringIndexOutOfBoundsException`，而**两种写法测试都全绿**。现在那层 clamp 有了纯 JVM
+     *   哨兵（`PageRendererSegmentTest`），改动这里或那里之前请先读对面那段 KDoc。
      * - **末尾补 `text.length` 是实测冗余、无哨兵的保险。** 删掉它 16 条用例全绿：真实 Compose 的
      *   末行 end 恒等于 `text.length`（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已在 8 个
      *   fixture × 4 个宽度上验证）。留着只为兜住"将来某个 overflow/maxLines 组合导致截断"。
+     *
+     *   注意这一句与上一句合起来才是 `LineBox` 那条不变式的两端（**不越界** + **铺满
+     *   `0..text.length`**），而**两端都由自称冗余的代码维持**：上一句把不越界托给
+     *   [segmentText] 的 clamp（那一端本轮已补上哨兵），本句这一端仍然只有"真实平台就是这样"
+     *   这一条实测支撑，**保险本身没有哨兵**——`lastEndEqualsTextLengthAndAllEndsAreInBounds`
+     *   验的是平台行为，不是这行代码。别把两端的证据强度记成一样。
      */
     override fun breakLines(
         text: String,
@@ -223,8 +246,10 @@ class ComposeLineBreaker(
      * ```
      *
      * 而且 `0f` 恰恰是最有吸引力的字面量——它是仓库里现存全部 `Typography(...)` 字面量用的值。
-     * 所以真正的护栏是 [renderPage] 开头那道 `require`：段间距不等于一个行高时**直接抛
-     * `IllegalArgumentException`**。本方法的作用是提供**正确答案**，不是阻止错误答案。
+     * 所以真正的护栏是 [renderPage] 开头那道 `require`：段间距与一个行高相差 **>= 0.5px** 时
+     * 抛 `IllegalArgumentException`。上面那个 `0f` 差的是一整个行高，被拦得稳稳的；
+     * 亚像素错配则约有一半在容差内被放行（那是刻意接受的，见 `SPACING_TOLERANCE_PX` 的 KDoc）。
+     * 本方法的作用是提供**正确答案**，不是阻止一切错误答案。
      *
      * ### 正确用法（Task 11 定义 `defaultTypography` 时）
      *

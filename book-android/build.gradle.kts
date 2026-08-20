@@ -52,6 +52,15 @@ dependencies {
     implementation(libs.spatial.ui.foundation)
     implementation(libs.spatial.ui.design)
 
+    // 本模块的**JVM 单测**（src/test）。这里只能测不碰 Compose 运行时的判据本体：
+    // `renderPage` 需要一个真实的 ComposeLineBreaker（TextMeasurer + Density），
+    // 纯 JVM 下构造不出来，所以整页渲染仍归 androidTest。
+    // 当前唯一的住户是 PageRendererSegmentTest——它钉住 `segmentText` 那层 clamp，
+    // 而 ComposeLineBreaker.breakLines "不 clamp 平台返回值"那条论证正压在那层 clamp 上
+    // （见两处 KDoc 互相点名的那一段）。放在 JVM 侧是刻意的：这个哨兵必须在**没有设备**时
+    // 也会红，否则它就和被它取代的那句"没有哨兵"一样不算护栏。
+    testImplementation(libs.junit)
+
     androidTestImplementation(platform(libs.spatial.bom))
     androidTestImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

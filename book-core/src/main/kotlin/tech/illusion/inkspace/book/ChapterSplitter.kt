@@ -104,9 +104,17 @@ object ChapterSplitter {
      * 首行只隔单换行"这种中文网络小说 TXT 的主流形态，会让"标题 + 正文首行"落进**同一个
      * 段落**，段内留着 `\n`。而 [HEADING_PATTERNS] 都以 `.*$` 收尾，正则的 `.` 默认不跨
      * `\n`，用整段去 `matches` 会**整段失配**——后果不是少切一两章，而是全书一章都切不出来，
-     * 目录塌成一条 `第 1 节` 固定分节回退。由 `treats the first line of a paragraph as the
-     * heading` 与 TxtParserTest 的 `splits chapters when a heading shares its paragraph
-     * with the first body line` 钉住。
+     * 目录退化成 [fixedSections] 的固定分节。
+     *
+     * ⚠️ **"塌成**一条** `第 1 节`"这个说法只在 `paragraphs.size <= 200` 时成立，早先这里
+     * （以及两条用例的 KDoc）就是这么写的，已更正。** 回退产出的是
+     * `ceil(paragraphs.size / fallbackParagraphsPerSection)` 条 `第 N 节`——1824 段的书是
+     * **10 条**，不是 1 条。**这正是小夹具从未暴露它的原因**：所有相关用例都只有几段，
+     * 恰好落在"1 条"那一档，于是"目录塌成一条"读起来像是判据，实际只是夹具规模的产物。
+     * 真实症状是"目录变成一串无意义的 `第 N 节`"，条数随书的段数走。
+     *
+     * 由 `treats the first line of a paragraph as the heading` 与 TxtParserTest 的
+     * `splits chapters when a heading shares its paragraph with the first body line` 钉住。
      *
      * 修在这里而不是改分段逻辑，是刻意的：块结构一字不动，排版层与"段内硬折行"的文件
      * 都不受影响，只修目录。

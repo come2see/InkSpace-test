@@ -72,7 +72,8 @@ class ReaderScreenRelayoutInstrumentedTest {
                 PicoTheme {
                     ReaderScreen(
                         vm = vm,
-                        blocks = book.blocks,
+                        // 块流不再由调用方传：它必须与页面同源，所以 ReaderScreen 从 vm 取
+                        // （见 ReaderViewModel.blocks 的 KDoc）。
                         // paragraphSpacingPx 传 0f：ReaderScreen 自己会过
                         // withBlankLineParagraphSpacing，这也顺带验证了那一步真的在做。
                         typography = Typography(fontSizePx, 1.6f, 0f, "instrumented"),

@@ -24,6 +24,23 @@ data class BookMeta(
     val author: String? = null,
     val format: BookFormat,
     val coverPath: String? = null,
+    /**
+     * 字符集**探测结果**的名字（`Charset.name()`），仅供展示与诊断。
+     *
+     * ### ⚠️ **不得**持久化后用于解码正文
+     *
+     * 这个值取决于**探测时看了多少字节**，因此同一本书在 [BookParser.parseMeta] 与
+     * [BookParser.parse] 上可以不同：`TxtParser.parseMeta` 只喂头部 4096 字节，`parse` 喂全文，
+     * 于是"头部纯 ASCII、中文只在正文里"的书前者给 `UTF-8`、后者给 `GB18030`。**以 `parse`
+     * 那份为准**（它看到的信息更多）。
+     *
+     * 把 `parseMeta` 那份存下来、下次开书时拿它去 `String(bytes, charset)`，就是用一个"只看了
+     * 开头"的猜测解全书：**整本乱码，而且不报错**。当前 `BookEntity` 没有 charset 列，所以这条
+     * 在结构上不可达——**但那是巧合，不是防线**，M2 的书库表一旦想缓存编码就会踩上。
+     *
+     * 真要缓存，缓存的必须是 `parse` 那一份，并且和"用户手动切换编码"（spec 第 5 章的正解）
+     * 走同一个字段。
+     */
     val charset: String? = null,
 )
 

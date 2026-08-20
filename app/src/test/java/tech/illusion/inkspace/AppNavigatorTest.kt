@@ -11,7 +11,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import tech.illusion.inkspace.book.Anchor
 import tech.illusion.inkspace.book.BookFormat
 import tech.illusion.inkspace.book.BookMeta
@@ -20,6 +22,7 @@ import tech.illusion.inkspace.book.BookTooLargeException
 import tech.illusion.inkspace.book.Chapter
 import tech.illusion.inkspace.book.Paragraph
 import tech.illusion.inkspace.book.ParsedBook
+import tech.illusion.inkspace.book.TxtParser
 import tech.illusion.inkspace.data.ProgressDao
 import tech.illusion.inkspace.data.ProgressEntity
 import tech.illusion.inkspace.data.ProgressRepository
@@ -30,9 +33,14 @@ import java.io.IOException
 /**
  * [AppNavigator] 的导航时序回归。
  *
- * 解析器与 DAO 都是替身，[File] 只当"名字 + 身份"用（[AppNavigator] 的 `bookIdOf` 被替换成
- * `nameWithoutExtension`，所以不碰磁盘）。所有解析都跑在 `StandardTestDispatcher` 上，
+ * 时序那几条用替身解析器与替身 DAO，[File] 只当"名字 + 身份"用（[AppNavigator] 的 `bookIdOf`
+ * 被替换成 `nameWithoutExtension`，所以不碰磁盘）。所有解析都跑在 `StandardTestDispatcher` 上，
  * 于是整条链路在虚拟时间里单线程推进，时序断言是确定的而不是碰运气。
+ *
+ * **文件末尾那几条例外**：`sniff` 的判据、`parse` 的大小守卫、以及
+ * "`sniff` → `parse` → `bookIdOf`"的顺序，只有对着**真实** `TxtParser` 和**真实文件**才测得到
+ * （[TableParser] 的 `sniff` 恒为 `true`，拿它测这些等于测夹具）。那几条用 [tmp] 造临时文件，
+ * 仍然是纯 JVM、不需要设备。
  *
  * ### 本文件真正要守的是"离开阅读器时 flush"，**不是** [AppNavigator.open] 的预 flush
  *
@@ -123,6 +131,38 @@ class AppNavigatorTest {
         progressRepo = repo,
         parseDispatcher = dispatcher,
         bookIdOf = { it.nameWithoutExtension },
+        readerFactory = { parsed, id ->
+            eventLog += "created:$id"
+            ReaderViewModel(parsed, repo, id)
+        },
+    )
+
+    /**
+     * 只有 sniff / 大小守卫那三条用真实 [tech.illusion.inkspace.book.TxtParser] 的用例需要真文件。
+     * 其余用例的 [File] 仍然只当"名字 + 身份"用，不碰磁盘。
+     */
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    /** 每次 `bookIdOf` 调用都记一笔——用来断言"超限文件没有被白哈希一遍"。 */
+    private val hashedFiles = mutableListOf<String>()
+
+    /**
+     * 用**真实**解析器的 navigator。sniff 的判据、`parse` 的大小守卫、以及 `open` 里
+     * `sniff → parse → bookIdOf` 的顺序都只有对着真实实现才测得到——[TableParser] 的
+     * `sniff` 恒为 `true`，用它测这些等于测夹具。
+     */
+    private fun realParserNavigator(
+        parser: BookParser,
+        dispatcher: TestDispatcher,
+    ) = AppNavigator(
+        parser = parser,
+        progressRepo = repo,
+        parseDispatcher = dispatcher,
+        bookIdOf = {
+            hashedFiles += it.name
+            it.nameWithoutExtension
+        },
         readerFactory = { parsed, id ->
             eventLog += "created:$id"
             ReaderViewModel(parsed, repo, id)
@@ -337,5 +377,148 @@ class AppNavigatorTest {
             shown!!.contains("40.0 MB") && shown.contains("超过 InkSpace 单本 32.0 MB 的上限"),
         )
         assertNull(nav.state.value.reader)
+    }
+
+    // ── sniff 接进 open 路径 ────────────────────────────────────────────────────
+
+    /**
+     * **跨模块契约哨兵：`sniff` 必须真的挡在 `parse` 前面。**
+     *
+     * 三份并行审计查明的因果链（每环都查证过）：`DevShelfScreen` 按**扩展名**筛 `.txt`、
+     * 从不调 `sniff`；[AppNavigator.open] 只在 `parse` **抛异常**时才设 [AppState.error]；
+     * 而 `TxtParser.parse` 在这里**抛不出来**——探测器返回 null → 回落 UTF-8 →
+     * `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD → 而 **U+0000 在 Java 里不算空白字符**，
+     * 活过了 `splitParagraphs` 的 `trim` 与 `filter`。于是一个 NUL 密集的二进制改名成 `.txt`
+     * 会被**当成一本乱码书正常打开**（上游那个样本实测 608 块、4 个"第 N 节"、NUL 比例 0.626；
+     * 那两个数是**那一个样本**的性质，本条不复算它们）。
+     *
+     * `sniff` 本身一直是对的：本夹具的 NUL 比例是 **5/8 = 0.625**（`i % 8 < 5` 那五个字节为 0），
+     * 远超 0.3 阈值 ⇒ 判二进制。缺的只是"有人去问它"。
+     *
+     * 断言的是**完整的错误文案**，不是"error 非空"：非空对"报错了但报的是别的原因"零鉴别力，
+     * 而这条要守的恰恰是**分类**正确（spec 第 5 章）。
+     *
+     * 变异对照：删掉 `open` 里那句 `if (!parser.sniff(file)) throw …`，本条立刻变红——
+     * 失败消息是 `reader` 非空 / `error` 为 null，也就是"它被当成书打开了"。
+     */
+    @Test
+    fun aBinaryFileRenamedToTxtIsRejectedAsNotAText() = runTest {
+        val disguised = tmp.newFile("看起来像书.txt")
+        // 4096 字节里 5/8 是 NUL；开头两字节不是 UTF-16 BOM，所以走字节口径。
+        disguised.writeBytes(ByteArray(4096) { i -> if (i % 8 < 5) 0 else (i % 250 + 1).toByte() })
+
+        val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
+        nav.open(disguised)
+
+        assertNull("非文本文件不得进入阅读页", nav.state.value.reader)
+        assertNull("失败后 opening 必须清掉", nav.state.value.opening)
+        assertEquals(
+            "错因必须分类成\"这不是文本文件\"，而且是用户看得懂的一句话",
+            "无法打开《看起来像书》：它看起来不是纯文本文件（内容不像文字）。" +
+                "InkSpace 现在只能打开 TXT，请确认这个文件没有被改成 .txt，或先转换成纯文本再试。",
+            nav.state.value.error,
+        )
+        assertTrue(
+            "被 sniff 拒掉的文件不该走到构造 ViewModel 那一步，实际事件：$eventLog",
+            eventLog.isEmpty(),
+        )
+    }
+
+    /**
+     * **已知边界，不是期望行为，也不要顺手去修。**
+     *
+     * `sniff` 的 NUL 密度判据只挡得住 NUL 密集的二进制，挡不住 ASCII 密集的容器格式：
+     * 本夹具（JFIF 文件头的前 64 字节）NUL 比例 **9/64 ≈ 0.141**，PDF 头是 0.000，
+     * 真实完整 JPEG 更低（上游实测 0.0249）——都低于 0.3，于是改名成 `.txt` 仍会被当书打开。
+     *
+     * 升级判据（例如加"不可解码字节比例"）是本项目**已两次裁掉**的投机复杂度：收益是挡住这种
+     * 边角输入，代价是拿"GBK/Big5 短片段被判成不可解码"这类**假阴性**去换，而假阴性的后果是
+     * 正常的书打不开，方向更糟。所以这条把现状钉成可执行文档——**谁将来升级判据，这里会变红，
+     * 那时请连同这段注释一起改，而不是把断言调宽松。**
+     *
+     * 与 `book-core` 那条 `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries…` 的分工：
+     * 那条测判据本体（`looksLikeText`），本条测**完整的 `open` 路径**——也就是"上一条用例新加的
+     * 那道 sniff 闸门没有顺带改变这类输入的结局"。
+     */
+    @Test
+    fun `KNOWN LIMITATION - an ASCII dense binary renamed to txt still opens as a book`() = runTest {
+        val jpeg = tmp.newFile("其实是张图.txt")
+        jpeg.writeBytes(
+            byteArrayOf(
+                0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10,
+                0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x48,
+                0x00, 0x48, 0x00, 0x00, 0xFF.toByte(), 0xDB.toByte(), 0x00, 0x43,
+                0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+                0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C,
+                0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+                0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D,
+                0x1A, 0x1C, 0x1C, 0x20, 0x24, 0x2E, 0x27, 0x20,
+            ),
+        )
+
+        val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
+        nav.open(jpeg)
+
+        val reader = nav.state.value.reader
+        assertNotNull("已知边界：ASCII 密集的容器格式当前仍会被当成书打开", reader)
+        assertNull("而且不会报任何错——这正是这条边界的危害所在", nav.state.value.error)
+        assertTrue("解析出来的是乱码块流，但确实非空", reader!!.book.blocks.isNotEmpty())
+    }
+
+    // ── 身份哈希与大小守卫的顺序 ────────────────────────────────────────────────
+
+    /**
+     * **顺序哨兵：`bookIdOf` 必须排在 `parse` 的大小守卫之后。**
+     *
+     * `contentHash` 对**整个文件**做 SHA-256（流式，所以不会 OOM，但耗时 O(文件大小)），
+     * 而 `TxtParser.parse` 开头那道 32MiB 守卫是唯一会拒收大文件的地方。反过来排的话
+     * （`bookIdOf(file) to parser.parse(file)` 就是反的，那是本轮之前的写法），一个 33MiB 的
+     * 超限文件要白算一遍全量哈希才报"文件太大"，用户吃到一段毫无用处的延迟。
+     *
+     * 这是**性能而非正确性**问题，所以断言的是"哈希一次都没发生"这个可观测事实，
+     * 而不是耗时。用注入的 `bookIdOf` 计数，不需要造 33MiB 文件。
+     *
+     * 变异对照：把 `open` 里那两句换回 `bookIdOf(file) to parser.parse(file)`，
+     * 本条变红（`hashedFiles` 变成 `[巨著.txt]`）。
+     */
+    @Test
+    fun anOversizedFileIsRejectedWithoutHashingIt() = runTest {
+        val file = tmp.newFile("巨著.txt")
+        file.writeBytes("第一段\n\n第二段\n".toByteArray())
+        // 比文件小一个字节的上限：sniff 仍会说它是文本（sniff 不看大小上限，由 book-core 的
+        // `sniff still recognizes an oversized file as text` 钉住），parse 则拒收。
+        val tight = TxtParser(maxFileSizeBytes = file.length() - 1)
+
+        val nav = realParserNavigator(tight, StandardTestDispatcher(testScheduler))
+        nav.open(file)
+
+        assertEquals(
+            "超限文件不得被哈希——大小守卫必须先跑",
+            emptyList<String>(),
+            hashedFiles,
+        )
+        assertNull(nav.state.value.reader)
+        val shown = nav.state.value.error
+        assertNotNull(shown)
+        assertTrue("错因必须是\"太大\"而不是别的分类，实际是：$shown", shown!!.contains("超过"))
+    }
+
+    /**
+     * 反向对照：**没超限**的书必须照常被哈希一次并进阅读页。
+     *
+     * 少了这条，上一条会被一个"干脆不叫 `bookIdOf` 了"的改动骗过去
+     * （`hashedFiles` 恒空 ⇒ 恒绿），而那会让所有书共用同一个 bookId。
+     */
+    @Test
+    fun aBookWithinTheLimitIsHashedExactlyOnce() = runTest {
+        val file = tmp.newFile("小书.txt")
+        file.writeBytes("第一段\n\n第二段\n".toByteArray())
+
+        val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
+        nav.open(file)
+
+        assertEquals(listOf("小书.txt"), hashedFiles)
+        assertEquals("小书", nav.state.value.reader?.bookId)
+        assertEquals(2, nav.state.value.reader?.book?.blocks?.size)
     }
 }

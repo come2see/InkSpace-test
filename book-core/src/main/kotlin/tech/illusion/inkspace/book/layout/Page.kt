@@ -39,8 +39,19 @@ data class LineBox(val blockIndex: Int, val startChar: Int, val endChar: Int)
  *    落在合法下标上，而以下两种情况都会让第 0 页的 [startAnchor] 晚于一个真实存在、且会被持久化
  *    的锚点，`indexOfLast` 于是返回 -1，直接拿去索引数组就是 `IndexOutOfBounds`：
  *    - **按章分页**：`paginate(blocks, 1..2, …)` 的第 0 页从 `Anchor(1, 0)` 开始，传入
- *      `Anchor(0, 0)` / `Anchor(0, 5)`（上一章的位置）即为 -1。这是 M1 的常规路径，不是边缘情形。
+ *      `Anchor(0, 0)` / `Anchor(0, 5)`（上一章的位置）即为 -1。
  *    - **章首是零长度块**：见下面第 2 条。
+ *
+ *    ⚠️ **这里早先写着"这是 M1 的常规路径，不是边缘情形"，那句是错的。** 两个触发点在 M1 的
+ *    生产路径上**都不可达**，依据是结构性的：第一种要求 `chapters[0].startBlock != 0`，而
+ *    `ChapterSplitter.split` 有显式守卫（首个标题不在块 0 时补一条 `第 1 节`、`startBlock = 0`），
+ *    固定分节回退也从 0 起，因此 `TxtParser`——M1 里唯一的 `BookParser` 实现——产出的章表首项
+ *    恒为 0；第二种要求 `ImageBlock`，而生产代码从不构造它。当前覆盖这两条的用例
+ *    （`ReaderViewModelTest` 的两条）用的是**人工夹具**。
+ *
+ *    **兜底仍然必须留着**：本类是 `book-core` 的公开类型，任何调用方都可以传任意 `blockRange`；
+ *    而 M2 的 EPUB 会同时带来"封面/版权页在首章之前"与"章首插图"两种形态，那时它就变成常规
+ *    路径了。缺了 `coerceAtLeast(0)` 的后果是 `IndexOutOfBounds` 崩在阅读页上。
  *
  *    **`coerceAtLeast(0)` 只挡这一个方向。** 反方向那个坑它挡不住，而且不在本文件里：视口病态或
  *    内容退化时 [Paginator.paginate] 返回**单空页**，其 [startAnchor] 退化为 `Anchor.START`，

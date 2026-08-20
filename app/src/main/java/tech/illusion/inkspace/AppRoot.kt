@@ -128,7 +128,7 @@ fun AppRoot(navigator: AppNavigator, modifier: Modifier = Modifier) {
         ReaderScreen(
             vm = reader.vm,
             // 传原始 typography：段间距对齐由 ReaderScreen 内部做。
-            blocks = reader.book.blocks,
+            // 块流**不**从这里传：它必须与页面同源，所以由 vm 自己交出（见 ReaderScreen 的 KDoc）。
             typography = typography,
             flushScope = flushScope,
             modifier = Modifier.weight(1f),

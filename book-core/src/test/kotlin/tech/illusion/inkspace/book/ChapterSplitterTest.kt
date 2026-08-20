@@ -192,6 +192,23 @@ class ChapterSplitterTest {
         assertEquals(200, chapters[2].startBlock)
     }
 
+    /**
+     * 上一条注入了 `perSection = 100`，所以**默认值 200 此前无人看管**。而
+     * [ChapterSplitter.firstLineOf] 与两条 Critical-2 用例的 KDoc 现在按
+     * `ceil(段数 / 200)` 描述"切不出章时目录会变成什么样"——那句话要成立，默认值就得钉住。
+     *
+     * 顺带把"塌成**一条** `第 1 节`"这个旧说法证伪：450 段得到 **3 条**，
+     * 而不是 1 条。1824 段的真实小说按同一公式是 10 条。
+     */
+    @Test
+    fun `the default fallback section size is 200 paragraphs`() {
+        val chapters = ChapterSplitter.split(List(450) { "正文$it" })
+
+        assertEquals(3, chapters.size)
+        assertEquals(listOf("第 1 节", "第 2 节", "第 3 节"), chapters.map { it.title })
+        assertEquals(listOf(0, 200, 400), chapters.map { it.startBlock })
+    }
+
     @Test
     fun `first chapter starts at block zero even if heading appears later`() {
         // 开头有序言但没有章节标题时，第 0 块必须属于某个章节，否则跳转会落空
@@ -245,8 +262,13 @@ class ChapterSplitterTest {
      * `TxtParser` 的空行模式会把"标题 + 正文首行"切成**同一个段落**，段内留着 `\n`。
      *
      * 此前 [ChapterSplitter] 用整段去匹配，而 [HEADING_PATTERNS] 都以 `.*$` 收尾、`.`
-     * 默认不跨 `\n`，于是**整段失配**——不是少切一两章，而是全书一章都切不出来，目录塌成
-     * 一条 `第 1 节` 固定分节回退。M1 的验收标准之一是"目录切分合理"，这条是它的护栏。
+     * 默认不跨 `\n`，于是**整段失配**——不是少切一两章，而是全书一章都切不出来，目录退化成
+     * `ceil(段数 / 200)` 条 `第 N 节` 的固定分节回退。M1 的验收标准之一是"目录切分合理"，
+     * 这条是它的护栏。
+     *
+     * ⚠️ 这段早先写的是"塌成**一条** `第 1 节`"——**那只在 ≤200 段的书上成立**，也就是本文件
+     * 全部夹具的规模，1824 段的真实小说会得到 10 条。措辞已按块数给公式，见
+     * [ChapterSplitter.firstLineOf] 的 KDoc。
      *
      * 修法是只用段落**首行**参与判定（块结构一字不动，排版层与硬折行文件都不受影响）。
      * 第二段刻意在标题后留了尾随空格，用来钉住首行必须 `trim`——否则 `Chapter.title`

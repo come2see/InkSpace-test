@@ -364,6 +364,50 @@ class PaginatorTest {
             assertTrue("range=$range", pages[0].lines.isEmpty())
         }
     }
+
+    /**
+     * **跨模块契约的一半。** [LineBreaker] 的契约第 4 条要求 `ends` 落在 `0..text.length` 内，
+     * 而 [Paginator] **依赖但不校验**它（接口 KDoc 就是这么写的）。这条把"不校验"钉成可执行事实：
+     * 越界的 `end` 被原样封进 [LineBox]，一路交给渲染层。
+     *
+     * 为什么这也值得一条用例：`:book-android` 的 `ComposeLineBreaker.breakLines` 刻意不 clamp
+     * 平台返回值，它的 KDoc 把"越界不会崩"**外包给** `renderPage` 的 `substring` clamp；而那层
+     * clamp 的 KDoc 长期写着"没有哨兵、删掉 16 条全绿、防的是将来"——按字面提示删掉，上游那条
+     * 论证就静默失效，症状是阅读页 `StringIndexOutOfBoundsException`，而**两种写法测试都全绿**。
+     * 修法是两端各补一个哨兵：本条钉"越界值真的会到达渲染层"（纯 JVM），
+     * `:book-android` 的 `PageRendererSegmentTest` 钉"到了那里会被安全 clamp"（也是纯 JVM）。
+     *
+     * 断言用**绝对期望值**而不是"两边算出来一样"：`endChar` 必须恰好是断行器给的 99，
+     * 且必须 > `text.length`（8），否则一个"顺手在 Paginator 里加了 clamp"的改动会让本条
+     * 无声通过。
+     */
+    @Test
+    fun `a line breaker that returns out of bounds ends produces out of bounds line boxes`() {
+        val text = "字".repeat(8)
+        val pages = Paginator(OutOfBoundsLineBreaker(end = 99))
+            .paginate(listOf(Paragraph(text)), 0..0, viewport, typography)
+
+        assertEquals(1, pages.size)
+        assertEquals(1, pages[0].lines.size)
+        assertEquals(LineBox(0, 0, 99), pages[0].lines[0])
+        assertTrue(
+            "Paginator 必须原样透传越界 end（不校验、不 clamp），实际 ${pages[0].lines[0].endChar}",
+            pages[0].lines[0].endChar > text.length,
+        )
+        // 锚点也跟着越界——这正是渲染层那层 clamp 要接住的东西。
+        assertEquals(Anchor(0, 99), pages[0].endAnchor)
+    }
+}
+
+/**
+ * 违约的断行器：对任何非空文本只给出一个**越界**的 end。用来钉住
+ * [Paginator] "依赖但不校验" [LineBreaker] 契约第 4 条这件事。
+ */
+private class OutOfBoundsLineBreaker(private val end: Int) : LineBreaker {
+    override fun breakLines(text: String, typography: Typography, maxWidthPx: Float): List<Int> =
+        if (text.isEmpty()) listOf(0) else listOf(end)
+
+    override fun lineHeightPx(typography: Typography): Float = typography.fontSizePx
 }
 
 /** 只为钉住行高兜底而存在：断行按 [FakeLineBreaker]，行高恒为给定的病态值。 */

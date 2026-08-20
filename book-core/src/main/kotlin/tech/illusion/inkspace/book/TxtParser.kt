@@ -41,9 +41,25 @@ class TxtParser(
     private val sniffBytes = 4096
 
     /**
-     * 只看内容判断是不是纯文本。**不看大小**：超限文件依然是文本，让这里返回 false
+     * 只看内容判断是不是纯文本。**不看大小上限**：超限文件依然是文本，让这里返回 false
      * 会把它推进"格式不支持"的分支，用户看到的失败原因就成了假的。拒收与可读理由
      * 由 [parseMeta] / [parse] 抛 [BookTooLargeException] 给出。
+     *
+     * ### 但它确实看一个大小：0 字节直接拒
+     *
+     * "不看大小"这句以前容易被读成"完全不碰 `length()`"，而下面第一行就有
+     * `file.length() == 0L`。两者不矛盾，因为判据不同：**上限**是收编策略（是文本、但我们
+     * 这一版读不下），**0 字节**是"这里没有内容可读"，连格式都无从谈起。由
+     * `sniff rejects empty files and directories` 与 `sniff still recognizes an oversized
+     * file as text` 分别钉住这两半。
+     *
+     * ⚠️ 与 [looksLikeText] 对"空"的口径**故意不一致**，别把两边对齐："只有一个 UTF-16 BOM"
+     * 的 2 字节文件在 [looksLikeText] 里返回 `true`（它是一个合法的空 UTF-16 文本文件，
+     * 字节构成上无可指责），而这里的 `length() == 0L` 拦的是**零字节**文件——两个判据问的是
+     * 不同的问题：本函数问"这个文件值得往下走吗"，[looksLikeText] 问"这段字节像文本吗"。
+     * 所以 2 字节 BOM 文件过得了本函数的门（`length() != 0`），再由 [looksLikeText] 放行；
+     * 0 字节文件在本函数就被拦下，[looksLikeText] 那条 `head.isEmpty() → false` 因此不可达
+     * （它仍然自有用例，理由见那里）。
      *
      * 判据本体见 [looksLikeText]。
      */
@@ -58,6 +74,21 @@ class TxtParser(
     /**
      * 只读文件头 4096 字节，自身不会 OOM；但仍然施加同一道大小守卫——如果 [parse]
      * 会拒收这本书，导入阶段就该失败，而不是让书库里多出一张永远打不开的卡片。
+     *
+     * ### ⚠️ 返回的 [BookMeta.charset] 可能与 [parse] 那份**不同**（有意的不一致）
+     *
+     * 本方法只把**头部 4096 字节**喂给 `CharsetDetector`，[parse] 喂**全文**。头部纯 ASCII、
+     * 中文只出现在正文里的书，两者会给出不同答案（前者 `UTF-8`，后者 `GB18030`）。
+     * **以 [parse] 的为准**——它看到的信息更多；本方法这份只用于书库卡片展示。
+     *
+     * 因此本方法返回的 charset **不得**被持久化后拿去解码正文：那等于用一个"只看了开头"的
+     * 猜测去解全书，症状是整本乱码，而且**不报错**。当前 `BookEntity` 没有 charset 列，所以
+     * 这条在结构上不可达——**但那是巧合，不是防线**，M2 的书库表一旦想缓存编码就会踩上。
+     *
+     * 这条契约此前**只写在 `TxtParserTest` 的一条用例注释里**（`parse fills meta from the file
+     * name and the detected charset`），三处生产 KDoc 一字未提——与 Task 6 那次"`sniff` 单方面
+     * 撤销 Task 4 的编码支持"是同一形状的隐患，故补进这里、[BookParser.parseMeta] 与
+     * [BookMeta.charset]。
      *
      * @throws BookTooLargeException 文件超过 [maxFileSizeBytes]。
      */
@@ -148,7 +179,15 @@ class TxtParser(
     }
 }
 
-/** NUL 密度超过这个比例即判为二进制。字节口径与码元口径共用同一个阈值。 */
+/**
+ * NUL 密度**达到**这个比例即判为二进制。字节口径与码元口径共用同一个阈值。
+ *
+ * 口径是 `ratio < THRESHOLD ⇒ 文本`，所以**恰好等于 0.3 判为二进制**。早先这行写的是
+ * "超过这个比例即判为二进制"，那与代码差一个边界；同文件对大小守卫的 `>` vs `>=` 是逐字
+ * 交代过的（"`>` 而不是 `>=`：恰好等于上限的书应当放行"），这里不该更松。
+ * 由 `looksLikeText rejects empty input` 顺带钉住方向（`NaN < 0.3f` 为 false ⇒ 空输入判二进制），
+ * 边界本身没有专门用例——阈值是启发式的，恰好落在 0.3 的真实文件没有意义，不为它造一条。
+ */
 private const val NUL_RATIO_THRESHOLD = 0.3f
 
 /**
@@ -156,7 +195,8 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
  * 短读截断语义、UTF-16 分支、以及下面明说的假阳性局限，都能直接喂字节数组验证，
  * 不必去构造真实文件（有些形态本地根本构造不出来）。
  *
- * **判据**：NUL 密度超过 [NUL_RATIO_THRESHOLD] 即判为二进制。但"一个 NUL"的口径分两种：
+ * **判据**：NUL 密度**达到** [NUL_RATIO_THRESHOLD] 即判为二进制（实现是
+ * `ratio < THRESHOLD ⇒ 文本`，所以恰好等于阈值算二进制）。但"一个 NUL"的口径分两种：
  *
  * - **带 UTF-16 BOM（`FF FE` / `FE FF`）时按 16 位码元统计**，只有 `0x0000` 码元才算。
  *   UTF-16 的每个 ASCII 字符自带一个 `0x00` 字节，按字节统计会得到约 0.5 的比例，
@@ -175,11 +215,23 @@ private const val NUL_RATIO_THRESHOLD = 0.3f
  *
  * **已知局限（假阳性）**：本判据只能挡住 NUL 密集的二进制，挡不住 ASCII 密集的容器
  * 格式——实测 PDF 与 JPEG 的文件头都会被判成文本，改名成 `.txt` 就会被当书解析成一堆
- * 乱码段落。这是**当前已知且刻意保留**的状态，由测试
- * `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and JPEG for text` 钉住。
- * 不在此时加"不可解码字节比例"之类的新判据，原因是 M1 的实际调用路径按扩展名筛 `.txt`
- * 后直接 `parse`，根本不经过 sniff；真正依赖 sniff 挡住误选文件的是 M2 的导入通道，
- * 届时才有真实场景来检验判据。
+ * 乱码段落。这是**当前已知且刻意保留**的状态，由 `book-core` 的
+ * `KNOWN LIMITATION - sniff mistakes ASCII-dense binaries like PDF and JPEG for text`
+ * 与 `:app` 的
+ * `KNOWN LIMITATION - an ASCII dense binary renamed to txt still opens as a book`
+ * 两条钉住（后者走完整的 `AppNavigator.open`）。
+ *
+ * ⚠️ **早先这里给出的理由已过期，别再照它推理。** 原文是"M1 的实际调用路径按扩展名筛 `.txt`
+ * 后直接 `parse`，**根本不经过 sniff**；真正依赖 sniff 的是 M2 的导入通道"。前半句现在**不成立**：
+ * `AppNavigator.open` 已在 `parse` 之前调 `sniff`（M1 里 NUL 密集的二进制改名成 `.txt` 会被当成
+ * 一本乱码书正常打开，实测 608 块 / 4 个"第 N 节"——`String(bytes, UTF_8)` 把不可解码字节换成
+ * U+FFFD，而 **U+0000 在 Java 里不算空白字符**，活过了 `trim` 与 `filter`，于是 `parse` 抛不出来）。
+ *
+ * **但结论不变：仍然不加"不可解码字节比例"之类的新判据。** 理由换成了正面的那一条——
+ * 加强判据的收益是挡住 PDF/JPEG 改名这种边角输入，代价是拿"GBK/Big5 短片段被判成不可解码"
+ * 这类假阴性去换（`CharsetDetector` 的 KDoc 里记着同构的实测：短 GBK 片段按 UTF-16BE 解码
+ * "像正文"占比达 1.00），而假阴性的后果是**正常的书打不开**，方向比假阳性更糟。
+ * 这是本项目已两次裁掉的那类投机复杂度，M2 的导入通道有真实场景时再谈。
  *
  * 另一处对称的假阳性：伪 BOM。二进制文件若恰好以 `FF FE` 开头就会走码元分支，NUL 只在
  * 奇数偏移出现的对抗性构造能绕过统计。真实二进制的零填充是对齐的，仍会被抓住
@@ -192,7 +244,9 @@ internal fun looksLikeText(head: ByteArray): Boolean {
     if (hasUtf16Bom(head)) {
         // BOM 之后的完整 16 位码元；奇数尾字节不足一个码元，忽略。
         val units = (head.size - 2) / 2
-        // 只有 BOM、没有正文：一个合法的空 UTF-16 文本文件。
+        // 只有 BOM、没有正文：一个合法的空 UTF-16 文本文件，字节构成上无可指责，放行。
+        // 注意这与 `TxtParser.sniff` 对 0 字节文件返回 false **不矛盾**：两者判据不同
+        // （那里问"这个文件值得往下走吗"，这里问"这段字节像文本吗"），完整交代见 sniff 的 KDoc。
         if (units == 0) return true
         var nul = 0
         for (i in 0 until units) {

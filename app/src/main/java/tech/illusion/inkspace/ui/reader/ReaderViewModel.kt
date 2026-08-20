@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import tech.illusion.inkspace.book.Anchor
+import tech.illusion.inkspace.book.Block
 import tech.illusion.inkspace.book.BookIndex
 import tech.illusion.inkspace.book.ParsedBook
 import tech.illusion.inkspace.book.layout.Page
@@ -48,16 +49,46 @@ data class ReaderState(
  * **永不存 `endAnchor`。** `endAnchor` 是不含语义，跨块时严格小于下一页的 `startAnchor`，
  * 用它去 `indexOfLast` 会定位回上一页，症状是"重开 App 退了一页"（`Page` KDoc 第 1 条）。
  *
- * ### `indexOfLast` 会返回 -1（两个真实触发点，都有用例）
+ * ### [blocks] 与 [ReaderState.page] 必须同源，所以块流由本类交出
+ *
+ * `LineBox.blockIndex` **只在产出它的那份块流里有意义**。渲染层
+ * （`ComposeLineBreaker.renderPage`）拿 `blocks.getOrNull(blockIndex)` 取文本，喂错列表的后果是
+ * **静默取到别的块的文本**（长度够时）或整段不画（取到 null 时）——不抛、不报错，
+ * `renderPage` 那道 `require` 只管段间距，管不到这件事。
+ *
+ * 早先 `ReaderScreen` 有一个独立的 `blocks` 参数，由 `AppRoot` 从 `OpenBook.book.blocks` 传入，
+ * 而 `page` 来自本类私有的 `parsed.blocks`——两份列表在类型上毫无绑定，"传错一份"只能靠
+ * 文档约定拦。**本仓库已两次判定"仅靠散文的护栏不算护栏"**（`Typography` 的 helper 就是因此
+ * 被要求改成可执行 `require`），所以这里改成从构造上排除：本类同时交出 [blocks] 与
+ * [ReaderState.page]，两者必然出自**同一个** [parsed]，`ReaderScreen` 不再有第二份可传。
+ *
+ * 剩下的表面积在 `PageSurface(page, blocks, …)`——它刻意不认识本类（instrumented 用例要能
+ * 手工喂页面），但它在生产里的唯一调用方是 `ReaderScreen`，而那里两个实参都取自同一个 `vm`。
+ *
+ * ### `indexOfLast` 会返回 -1（两个触发点，**M1 生产路径上都不可达**）
  *
  * `pages.indexOfLast { it.startAnchor <= anchor }` 只在"锚点不早于第 0 页起点"时落在合法下标上。
- * 本类按章分页，所以下面两种输入都会让它返回 -1，必须 `.coerceAtLeast(0)`：
+ * 本类按章分页，所以下面两种输入会让它返回 -1，必须 `.coerceAtLeast(0)`：
  *
  * 1. **锚点早于本章第一页**：首章之前有前置内容（封面/版权页）时，
  *    `BookIndex.chapterIndexOf` 对落在前置内容里的锚点返回 0（它的 KDoc 明确了这一点），
  *    而第 0 章的第一页从 `chapters[0].startBlock` 开始，于是页首晚于锚点。
  * 2. **章首是零长度块**：章的第一个块是 `ImageBlock` 时它产不出任何 `LineBox`，
  *    第一页的 `startAnchor` 跳到了下一个块，而 `Anchor(章首块, 0)` 仍属于本章。
+ *
+ * ⚠️ **这里早先写着"两个真实触发点"，那是错的。** 两者在 M1 的生产路径上都**不可达**，依据是
+ * 结构性的、不是"没测出来"：
+ *
+ * - 触发点 1 要求 `chapters[0].startBlock != 0`，而 `ChapterSplitter.split` 有显式守卫
+ *   （`if (found.first().startBlock != 0) found.add(0, Chapter("第 1 节", 0))`，见其代码），
+ *   固定分节回退也从 0 起，所以它产出的章表首项恒为 0；`TxtParser` 是 M1 里唯一的 `BookParser`
+ *   实现，`AppGraph` 也只装配它。
+ * - 触发点 2 要求 `ImageBlock`，而生产代码从不构造它（`TxtParser` 只产 `Paragraph`）。
+ *
+ * 所以 `coerceAtLeast(0)` 当前是**为 M2 的 EPUB 保留的兜底**（那时封面图与前置内容都会出现），
+ * 覆盖它的两条用例（`anAnchorEarlierThanTheFirstPageOfItsChapterResolvesToPageZero` /
+ * `anAnchorOnAZeroLengthChapterHeadResolvesToPageZero`）用的是**人工夹具**，不是生产形态。
+ * **兜底代码保留**：它便宜，而缺了它是 `IndexOutOfBounds` 崩在阅读页上。
  *
  * ### 单空页不是一个位置，而且"接下来怎么办"要分成因
  *
@@ -88,8 +119,9 @@ data class ReaderState(
  *   症状同样是"重开 App 回到全书开头"。两个触发源（`LaunchedEffect { restore() }` 与布局回调）
  *   互不排序，所以这不是理论情形。
  *
- * 两条各有独立用例（`aLegalLayoutBeforeRestoreDoesNotRecord` / `aDegenerateViewportDoesNotRecord`），
- * 且各自的变异对照只打红自己那一条——见 task-10-report.md 的变异矩阵。
+ * 两条各有独立用例（`aLegalLayoutArrivingBeforeRestoreDoesNotRecord` /
+ * `aDegenerateViewportDoesNotRecordAndDoesNotLoseThePosition`），且各自的变异对照只打红自己
+ * 那一条——见 task-10-report.md 的变异矩阵。
  *
  * ### 位置比较一律用 `Anchor.compareTo`
  *
@@ -118,6 +150,15 @@ class ReaderViewModel(
     private val index = BookIndex(parsed.blocks)
     private val _state = MutableStateFlow(ReaderState())
     val state: StateFlow<ReaderState> = _state.asStateFlow()
+
+    /**
+     * 本书的块流——**渲染 [ReaderState.page] 时必须用这一份**。
+     *
+     * 它与 [state] 出自同一个 `parsed`，所以"页面与块流不同源"这件事在 `ReaderScreen` 里
+     * 按构造不可能发生。理由与被它取代的那个 `ReaderScreen(blocks = …)` 参数见类 KDoc
+     * 「[blocks] 与 [ReaderState.page] 必须同源」。
+     */
+    val blocks: List<Block> get() = parsed.blocks
 
     /** 唯一的位置真相。[publish] 之后它总等于当前页的 `startAnchor`（见类 KDoc 的归一化一节）。 */
     private var anchor: Anchor = Anchor.START

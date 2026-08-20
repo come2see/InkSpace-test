@@ -95,7 +95,14 @@ class Paginator(private val breaker: LineBreaker) {
         var used = 0f
 
         fun flush() {
-            // **空页永不产出的真正防线就在这个 if。** 详见下面行循环里那句同义守卫的说明。
+            // 这个判空与下面行循环里 `current.isNotEmpty() &&` 那半个条件**互为冗余**：
+            // 实测单删任何一处，12 条用例全绿、行为不变；只有**两处同时**删掉才会产出空页面，
+            // 此时 `viewport too short for even one line still yields one line per page` 变红。
+            //
+            // ⚠️ 早先这里写的是"**空页永不产出的真正防线就在这个 if**"，而下面那句写着"这半个
+            // 条件并不是那道防线"。两句合起来会让人放心删掉下面那半个条件——**那个措辞过强、
+            // 与同一份实测矛盾，已按实测统一**：两处谁都不是"真正的那一个"，谁都不能凭
+            // "另一处才是防线"被删。改动任一处都必须重跑上面那条用例。
             if (current.isNotEmpty()) {
                 pages += Page(current.toList())
                 current = mutableListOf()
@@ -145,9 +152,10 @@ class Paginator(private val breaker: LineBreaker) {
                 // 已有内容且放不下这一行 → 换页。视口比行高还矮时（`used + lineHeight > heightPx`
                 // 恒真）必须强行把这一行放进空页面，否则产出零行页面、翻页永远前进不了。
                 //
-                // 但**这半个 `current.isNotEmpty() &&` 并不是那道防线**：`flush()` 自己也判空，
+                // 但**这半个 `current.isNotEmpty() &&` 不是单独承重的**：`flush()` 自己也判空，
                 // 两者互为冗余，单删任何一个行为都不变（实测：单删本条件、或单删 flush 里的判空，
-                // 12 条用例全绿）。只有两处同时删掉才会产出空页面，此时
+                // 12 条用例全绿）——反过来也一样，那一处也不是"真正的防线"，见它的注释。
+                // 只有两处同时删掉才会产出空页面，此时
                 // `viewport too short for even one line still yields one line per page` 变红——
                 // 它是这条不变式唯一的哨兵，改这两处任何一处时都必须重跑它。
                 if (current.isNotEmpty() && used + lineHeight > viewport.heightPx) flush()

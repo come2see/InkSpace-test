@@ -120,8 +120,23 @@ import kotlin.math.abs
  * ### 为什么是 [ComposeLineBreaker] 的扩展函数而不是顶层函数
  *
  * 上面那道 `require` 需要 [ComposeLineBreaker.lineHeightPx]（**实测**行高，算术值不够，差 0.6px 也会
- * 让预留与实绘对不上）。做成扩展函数而不是搬进类体，是为了保留本文件与 `segmentText` 的私有性；
- * 调用点与成员方法完全一致：`breaker.renderPage(page, blocks, typography)`。
+ * 让预留与实绘对不上）。做成扩展函数而不是搬进类体，是为了不让 [ComposeLineBreaker] 的类体
+ * 与公开表面积再长大一圈（它已经承载了样式/行高/缓存三件事）；调用点与成员方法完全一致：
+ * `breaker.renderPage(page, blocks, typography)`。
+ *
+ * 早先这条理由写的是"保留本文件与 `segmentText` 的私有性"——[segmentText] 现在是 `internal`
+ * （为了让那层 clamp 有可执行哨兵，见它的 KDoc），所以那半句已不成立，去掉了。
+ *
+ * ### ⚠️ [blocks] 必须是**产出 [page] 的那一份**
+ *
+ * `LineBox.blockIndex` 只在产出它的那份块流里有意义。喂另一份等长列表 ⇒ `getOrNull` 取到
+ * **别的块的文本**；喂较短的列表 ⇒ 取到 `null`、那一段整体不画。两种后果都**不抛、不报错**，
+ * 上面那道 `require` 只看 [typography]，管不到这件事。
+ *
+ * 下面「[typography] 只被 `require` 使用，不影响返回值」那一节说的是"输出只由 [page] 与
+ * [blocks] 决定"——**那句话不含"[blocks] 可以随便换一份"的意思**，恰恰相反：它把 [blocks]
+ * 列成了决定输出的两个输入之一。调用方侧的消除方式见 `ReaderViewModel.blocks` 的 KDoc
+ * （`:app` 已改成由持有 `page` 的那个对象同时交出 `blocks`，不再有第二份可传）。
  */
 fun ComposeLineBreaker.renderPage(
     page: Page,
@@ -206,16 +221,36 @@ private const val SPACING_TOLERANCE_PX = 0.5f
 /**
  * 取块文本上 `[first.startChar, last.endChar)` 的片段，并去掉末尾的一个 `\n`（理由见 [renderPage]）。
  *
- * 区间做了防御性 clamp：契约要求 `LineBox` 落在 `0..text.length` 内，但
- * [tech.illusion.inkspace.book.layout.Paginator] 不校验，[ComposeLineBreaker] 也刻意不 clamp
- * 断行器的返回值。越界只会在这里 `substring` 时才崩，所以兜在这里——渲染宁可少画几个字，
- * 也不该让阅读页闪退。
+ * `internal` 而不是 `private`：这层 clamp 是别处论证的落点（见下），必须有可执行哨兵，而
+ * [renderPage] 需要一个真实的 [ComposeLineBreaker] 接收者（`TextMeasurer` + `Density`），
+ * 纯 JVM 单测里构造不出来。把判据本体开放到模块内，就能像 `book-core` 的
+ * `looksLikeText` 那样直接喂参数验证。哨兵：`PageRendererSegmentTest`（`:book-android` 的
+ * **JVM 单测**，不需要设备）。
  *
- * **这层 clamp 没有哨兵**：删掉它 androidTest 16 条全绿，因为真实断行器 + `Paginator` 产出的
- * `LineBox` 从不越界（`lastEndEqualsTextLengthAndAllEndsAreInBounds` 已经证明了这一点）。
- * 它防的是"将来某个 LineBox 来源不再守契约"，不是当前存在的 bug。
+ * ### ⚠️ 这层 clamp 是 [ComposeLineBreaker.breakLines] "不 clamp"那条论证的**唯一**落点
+ *
+ * 依赖方向是单向的、必须成对读：
+ *
+ * - [ComposeLineBreaker.breakLines] 刻意**不** clamp 断行器返回的 `ends`，它的 KDoc 明确把
+ *   "越界不会导致崩溃"这件事**外包给本函数**（"渲染层 renderPage 自己做了安全 substring"）。
+ * - [tech.illusion.inkspace.book.layout.Paginator] 也不校验，会把越界的 `end` 原样封进
+ *   `LineBox`（由 `PaginatorTest` 的
+ *   `a line breaker that returns out of bounds ends produces out of bounds line boxes` 钉住，
+ *   纯 JVM）。
+ * - 于是越界值一路走到这里的 `substring`，**只有这里挡得住**。删掉本函数的两个 `coerceIn`
+ *   等于让那条论证静默失效，阅读页 `StringIndexOutOfBoundsException`。
+ *
+ * **早先这里写着"这层 clamp 没有哨兵：删掉它 androidTest 16 条全绿"，那句话是本轮补哨兵的
+ * 直接动机**——它字面上邀请后来者删掉这几行（"防的是将来"），而上游那条论证正压在它身上。
+ * 现在有哨兵了：`PageRendererSegmentTest` 里越界/负值两个方向各一条，删掉任一个 `coerceIn`
+ * 即变红（实测红集合三条，失败消息是 `StringIndexOutOfBoundsException`，不是断言不等）。
+ *
+ * 仍然如实记着的部分：**真实链路上越界不会发生**（真实 Compose 的 `ends` 恒在界内，
+ * `lastEndEqualsTextLengthAndAllEndsAreInBounds` 在 8 个 fixture × 4 个宽度上验过），
+ * 所以 androidTest 那 16 条确实抓不到它。这层 clamp 防的是"某个 `LineBox` 来源不再守契约"，
+ * 而那个来源现在包括**测试替身**与 M2 的新格式。
  */
-private fun segmentText(text: String, first: LineBox, last: LineBox): String {
+internal fun segmentText(text: String, first: LineBox, last: LineBox): String {
     val start = first.startChar.coerceIn(0, text.length)
     val end = last.endChar.coerceIn(start, text.length)
     return text.substring(start, end).removeSuffix("\n")

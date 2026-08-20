@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tech.illusion.inkspace.book.BookParser
 import tech.illusion.inkspace.book.ParsedBook
+import tech.illusion.inkspace.book.UnsupportedBookFormatException
 import tech.illusion.inkspace.data.ProgressRepository
 import tech.illusion.inkspace.ui.reader.ReaderViewModel
 import java.io.File
@@ -93,16 +94,21 @@ data class AppState(
  *
  * 尽力而为，且有残余窗口（它的 KDoc 说明了）。不能替代上面任何一条。
  *
- * ### 解析必须隔离
+ * ### 解析必须隔离，且失败要**分类**
  *
  * 一本坏书只能让这一本打不开。[parser] 的 `parse` 会抛（`BookTooLargeException`、编码/IO 故障），
  * 所以它被 `runCatching` 包着，失败写进 [AppState.error]，书架照常可用。
  * `BookTooLargeException.message` 本来就是面向用户的中文，直接展示。
  *
+ * "格式不支持"是**另一类**，而且**只能由 `sniff` 给出**：`parse` 在非文本输入上不保证抛异常
+ * （详见 [open] 的 KDoc）。所以 [open] 在 `parse` 之前调一次 `sniff`，`false` 转成
+ * `UnsupportedBookFormatException`，走同一个错误态。
+ *
  * @param parseDispatcher 解析跑在这里。`TxtParser.parse` 会一次性读全文并切段，
  *   32MiB 的上限意味着它可能占用秒级 CPU，绝不能在 Main 上跑。
  * @param bookIdOf 书的身份。默认是**文件内容哈希**，不是路径——同一本书换个文件名仍是同一本，
- *   而不同内容占用同一个文件名不会互相冒领进度。
+ *   而不同内容占用同一个文件名不会互相冒领进度。它读**整个文件**，所以 [open] 只在 `parse`
+ *   （连带它的大小守卫）通过之后才调它，见 [open] 的 KDoc。
  * @param readerFactory 只为可测而存在：测试用它观测"第二本的 ViewModel 是在哪一刻被构造的"。
  *   生产代码用默认值。
  */
@@ -122,13 +128,39 @@ class AppNavigator(
     private val gate = Mutex()
 
     /**
-     * 打开一本书：先把上一本落盘，再解析，再构造状态机。
+     * 打开一本书：先把上一本落盘，再判格式、解析、算身份，最后构造状态机。
      *
      * 无论解析成功与否，那次 flush 都已经发生——把它放在解析**之前**而不是"成功之后、构造之前"，
      * 是因为"坏书打不开"和"上一本的位置该不该保住"是两件无关的事。
      *
      * 那次 flush 是**前向护栏**（当前 UI 走不到，M2 会让它变成主路径），不是主机制；
      * 主机制是 [back] 那一路。见类 KDoc。
+     *
+     * ### ⚠️ 第 ② 步三件事的**顺序是承重的**，两条各自的理由
+     *
+     * **`sniff` 必须在 `parse` 之前，否则"这不是文本文件"根本没人报。** `DevShelfScreen` 按
+     * **扩展名**筛 `.txt`、从不调 `sniff`，而本方法只在 `parse` **抛异常**时才设
+     * [AppState.error]——`TxtParser.parse` 在这里**抛不出来**：探测器返回 null → 回落 UTF-8 →
+     * `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD → 而 **U+0000 在 Java 里不算空白字符**，
+     * 活过了 `trim` 与 `filter`。上游实测：一个 NUL 密集的二进制改名成 `.txt` 会被**当成一本
+     * 乱码书正常打开**（那个样本 608 块、4 个"第 N 节"，NUL 比例 0.626）。`sniff` 本身一直是
+     * 对的（0.626 >= 0.3 ⇒ 判二进制），只是 M1 的这条路径没用它。本轮的哨兵夹具是构造的
+     * （4096 字节里 5/8 为 NUL ⇒ 0.625），块数/节数没有复算——那两个数是上游样本的性质，
+     * 不是判据。spec 第 5 章要求"解析失败必须分类"，
+     * [UnsupportedBookFormatException] 就是"格式不支持"那一类。
+     * 哨兵：[tech.illusion.inkspace.AppNavigatorTest] 的
+     * `aBinaryFileRenamedToTxtIsRejectedAsNotAText`。
+     *
+     * **已知代价（不修）**：`sniff` 挡不住 ASCII 密集的容器格式——真 JPEG 的头部 NUL 比例实测
+     * 只有 0.0249，PDF 是 0.000，改名成 `.txt` 仍会被当书打开。那是 `TxtParser.looksLikeText`
+     * 已裁定"只记录、不升级判据"的已知边界（升级判据要拿 GBK/Big5 短片段的假阴性去换，
+     * 方向更糟），由 `KNOWN LIMITATION - an ASCII dense binary renamed to txt still opens as a
+     * book` 钉成可执行文档。
+     *
+     * **[bookIdOf] 必须在 `parse` 之后**，因为它对**整个文件**做 SHA-256，而 `parse` 开头那道
+     * 32MiB 守卫是唯一会拒收大文件的地方。反过来（本方法早先就是反的）意味着一个 33MiB 的文件
+     * 要白算一次全量哈希才报"文件太大"，用户看到可见延迟。这是性能而非正确性，但顺序是免费的。
+     * 哨兵：`anOversizedFileIsRejectedWithoutHashingIt`。
      */
     suspend fun open(file: File) = gate.withLock {
         // ① 前向护栏：换书前 await 一次 flush。当前 UI 走不到，M2 会让它变成主路径。见类 KDoc。
@@ -137,8 +169,14 @@ class AppNavigator(
         _state.value = AppState(opening = file.nameWithoutExtension)
 
         // ② 解析隔离。runCatching 里全是非 suspend 调用，所以它不会吞掉 CancellationException。
+        //    三件事的顺序见本方法 KDoc，别重排：
+        //    sniff（判格式，只读 4096 字节）→ parse（含 32MiB 守卫）→ bookIdOf（全量 SHA-256）。
         val loaded = withContext(parseDispatcher) {
-            runCatching { bookIdOf(file) to parser.parse(file) }
+            runCatching {
+                if (!parser.sniff(file)) throw UnsupportedBookFormatException(file.name)
+                val book = parser.parse(file)
+                bookIdOf(file) to book
+            }
         }
 
         _state.value = loaded.fold(
@@ -198,6 +236,15 @@ internal fun openFailureMessage(file: File, cause: Throwable): String =
  *
  * 流式读、64KiB 缓冲：`TxtParser` 允许 32MiB 的书，`readBytes()` 再多吃一份那么大的数组是
  * 纯浪费——哈希本来就不需要整块内容同时在内存里。
+ *
+ * ### ⚠️ 调用顺序要求：**在体积守卫之后**调用
+ *
+ * 本函数无论文件多大都会**读完整个文件**（流式，所以不会 OOM，但时间是 O(文件大小)）。
+ * 它没有、也不应该有自己的大小上限——身份计算不该猜"多大算太大"。因此调用方必须先让
+ * `BookParser.parse` / `parseMeta` 的 `BookTooLargeException` 那道闸跑完：否则一个 33MiB 的
+ * 超限文件会先白算一次全量 SHA-256，再报"文件太大"，用户等到的那段延迟毫无用处。
+ * `AppNavigator.open` 的第 ② 步按 `sniff → parse → bookIdOf` 排序正是为此，
+ * 由 `anOversizedFileIsRejectedWithoutHashingIt` 钉住。
  */
 internal fun File.contentHash(): String {
     val digest = MessageDigest.getInstance("SHA-256")

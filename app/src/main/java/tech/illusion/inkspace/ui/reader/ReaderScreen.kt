@@ -25,7 +25,6 @@ import com.pico.spatial.ui.design.Text
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import tech.illusion.inkspace.book.Block
 import tech.illusion.inkspace.book.android.ComposeLineBreaker
 import tech.illusion.inkspace.book.layout.Paginator
 import tech.illusion.inkspace.book.layout.Typography
@@ -43,7 +42,9 @@ import tech.illusion.inkspace.ui.theme.LocalInkPaper
  *
  * ### 段间距对齐在这里做，不交给调用方
  *
- * `renderPage` 要求 `paragraphSpacingPx == lineHeightPx(typography)`，违约直接抛。取值的唯一
+ * `renderPage` 要求 `paragraphSpacingPx == lineHeightPx(typography)`，差一整个行高（没走 helper 的
+ * 典型形态）直接抛；容差是 0.5px，所以它拦的是"整体没对齐"，不是亚像素漂移
+ * （见 `SPACING_TOLERANCE_PX` 的 KDoc）。取值的唯一
  * 正确入口是 `withBlankLineParagraphSpacing`，而它**依赖实测行高**，所以必须在拿到 `breaker`
  * 之后算、并随 `typography` 变化重算。放在这里而不是要求调用方先对齐，是因为"忘了对齐"的后果
  * 是阅读页第一次渲染就崩；而这个 helper 是幂等的（对已对齐的输入原样返回同一个值），
@@ -115,13 +116,23 @@ import tech.illusion.inkspace.ui.theme.LocalInkPaper
  * 数据库故障**永久终止**循环（并向上传播），此后"待写值保留、下一次 flush 仍能落盘"这条
  * 性质就没有"下一次"可依。
  *
+ * ### ⚠️ 块流从 [vm] 取，**不接受**调用方传入
+ *
+ * 早先本函数有一个 `blocks: List<Block>` 参数（`AppRoot` 从 `OpenBook.book.blocks` 传进来），
+ * 而页面来自 `vm` 私有的 `parsed.blocks`。`LineBox.blockIndex` 只在产出它的那份列表里有意义，
+ * 所以两份不一致时 `renderPage` 会**静默取到别的块的文本**或整段不画——不抛、不报错，
+ * 它那道 `require` 只管段间距。两份列表之间没有任何类型层面的绑定，"传错一份"只能靠文档拦，
+ * 而本仓库已两次判定"仅靠散文的护栏不算护栏"。
+ *
+ * 现在两者都从同一个 `vm` 取（`state.page` 与 `vm.blocks` 必然出自同一个 `parsed`），
+ * 于是这个错误在构造上不可能发生。见 `ReaderViewModel.blocks` 的 KDoc。
+ *
  * @param typography 基础排版参数。**不需要**调用方先对齐段间距，本函数会做。
  * @param flushScope 生命周期长于阅读器分支的作用域，用于离开阅读器时落盘。
  */
 @Composable
 fun ReaderScreen(
     vm: ReaderViewModel,
-    blocks: List<Block>,
     typography: Typography,
     flushScope: CoroutineScope,
     modifier: Modifier = Modifier,
@@ -140,7 +151,8 @@ fun ReaderScreen(
     Column(modifier = modifier.fillMaxSize()) {
         PageSurface(
             page = state.page,
-            blocks = blocks,
+            // 与 state.page 同源：两者都出自 vm 手里那一个 parsed，见本函数 KDoc。
+            blocks = vm.blocks,
             breaker = breaker,
             typography = aligned,
             onTextAreaChanged = { widthPx, heightPx -> textArea = IntSize(widthPx, heightPx) },
