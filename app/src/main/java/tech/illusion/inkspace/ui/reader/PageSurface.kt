@@ -105,23 +105,41 @@ fun PageSurface(
     val padX = with(density) { PageHorizontalPadding.roundToPx() }
     val padY = with(density) { PageVerticalPadding.roundToPx() }
 
-    // 存的是**容器原始尺寸**，不是扣完内边距的结果。这一点是承重的，但**理由是帧序，不是
-    // "回调不触发"**——下面这段措辞是第二版，第一版的因果被复审证伪了，原文与更正一并留着。
+    // 存的是**容器原始尺寸**，不是扣完内边距的结果，于是宽/高在**组合阶段**派生。
     //
-    // ❌ 第一版写的（**假的**）："density 变化而容器像素尺寸不变时 `onSizeChanged` 不会重新
-    //    触发，于是 `padX` 是新值、缓存的宽是旧值。" 复审把实现退回缓存派生宽的形态并给上报
-    //    序列加探针，实测 `REPORTLOG = [2308, 2300]`——**回调确实重新触发了**。原因是那个
-    //    lambda 捕获了 `padX`，density 变化使 modifier 节点更新、回调被重新调用。
+    // ⚠️ 这段理由被改过三次，**前两版都写了假因果**。第三版（本版）是唯一有实测支撑的，
+    //    而它的结论是"**本形态没有哨兵**"——别再把它读成"某个测试钉住了它"。
     //
-    // ✅ 真正被关掉的缺陷是**一帧偏斜**：`onSizeChanged` 跑在 **layout 阶段、子节点测量之后**。
-    //    所以"上报新面积"的那一帧，`BasicText` 已经按**上一次组合**的宽测量完了——分页器拿到
-    //    2300、`BasicText` 拿到 2308，两边差 8px。缓存形态下 (B) 稳定变红 2/2：
-    //    `density=2.7：expected:<2300> but was:<2308>`。
+    // ❌ 第一版："density 变化而容器像素尺寸不变时 `onSizeChanged` **不会重新触发**，
+    //    于是 `padX` 是新值、缓存的宽是旧值。" —— **假的，已独立复现证伪。** 把实现退回
+    //    "在 `onSizeChanged` 里算好并缓存派生宽"的形态、在回调里打探针，4 档 density 循环下
+    //    每一档都重新触发了：
+    //        padX=126 derivedW=2308 → padX=130 derivedW=2300
+    //                              → padX=144 derivedW=2272 → padX=126 derivedW=2308
+    //    原因是那个 lambda 捕获了 `padX`，density 变化使 modifier 节点更新、回调被重新调用。
     //
-    //    在**组合阶段**派生 `textWidthPx`（就是下面这两行）则让宽度与 `padX` 同属一次组合的
-    //    产物，测量时两者必然一致，偏斜消失。
+    // ❌ 第二版（照抄复审）："真正的缺陷是**一帧偏斜**——`onSizeChanged` 跑在 layout 阶段、
+    //    子节点测量之后，所以上报新面积的那一帧 `BasicText` 还按上一次组合的宽测量，
+    //    分页器拿到 2300 而 `BasicText` 拿到 2308；缓存形态下 (B) 稳定变红 2/2。"
+    //    —— **我复现不出来。** 同一个退回形态下：**7 条 instrumented 全绿**，(B) 不红；
+    //    再加一道配对探针（每次派生 + 每次 `BasicText` 测量都打一行）显示**任何一次派生之后
+    //    的每一次测量都用的是新宽**，没有出现过"派生成 2300 之后还在 2308 上测量"：
+    //        derivedW=2308 → measure 2308, 2308
+    //        derivedW=2300 → measure 2300, 2300
+    //        derivedW=2272 → measure 2272, 2272
+    //    即**偏斜在这个配置下根本没发生**，(B) 也就无从变红。
     //
-    // 由 `paginationWidthEqualsTheWidthBasicTextReceives` 的多 density 循环钉住。
+    //    差异成因（**推断，未进一步实验**）：instrumented 用例在 `breaker` 重建时
+    //    （density 变化必然重建）把 `shown` 置回 null，于是那一帧正文**根本没有被组合**，
+    //    携带旧宽的那一次测量不存在。跨 density 保留页面的调用方才会暴露它。
+    //
+    // ✅ 本形态保留的真实理由：**构造性不变式，不是实测差异**。`padX` 与 `textWidthPx` 同属
+    //    一次组合的产物，所以"分页器与 `BasicText` 拿到不同宽"这件事**按构造不可能**发生，
+    //    无论调用方拿它的页面怎么办。退回缓存形态则把这一点变成"取决于调用方在 density 变化时
+    //    是否恰好丢掉了旧页面"。
+    //
+    // **哨兵状态：无。** 退回形态 7 条全绿，所以本仓库**没有**任何用例能区分两种写法。
+    // 改动这两行时不要指望测试会响。
     var containerSize by remember { mutableStateOf<IntSize?>(null) }
     val measured = containerSize
     // 分页与渲染共用的那个 Int。null 表示"还没被测量过"。
