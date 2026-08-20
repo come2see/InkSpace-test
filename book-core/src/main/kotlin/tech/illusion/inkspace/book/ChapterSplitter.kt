@@ -4,9 +4,13 @@ package tech.illusion.inkspace.book
  * TXT 没有结构化目录，只能靠标题正则切分。
  *
  * 关键约束：标题必须**独占一行、足够短、且不是一个句子**。否则正文里出现"第一章"字样就会被
- * 误判成章节，在长篇小说里这种误切会产生几百个假章节，目录直接不可用。三道通用守卫
- * （**起始锚定**、[MAX_HEADING_LENGTH]、[SENTENCE_END_CHARS]）对**所有** [HEADING_PATTERNS]
- * 一视同仁，新增模式不得绕过——见 [isHeading]。
+ * 误判成章节，在长篇小说里这种误切会产生几百个假章节，目录直接不可用。三道守卫
+ * （**起始锚定**、长度上限、[SENTENCE_END_CHARS]）见 [isHeading]，新增模式不得绕过。
+ *
+ * ⚠️ **"三道守卫对所有模式一视同仁"这句话已经不再完整**（早先这里就是这么写的）：起始锚定与
+ * [SENTENCE_END_CHARS] 仍然一视同仁，**长度上限已按模式分化**——卷标记拿到了
+ * [MAX_VOLUME_HEADING_LENGTH] 这份额外额度，其余模式仍是 [MAX_HEADING_LENGTH]。分化本身是
+ * 一次有意的例外，代价与方向问题写在 [MAX_VOLUME_HEADING_LENGTH] 里，别把它当成惯例照抄。
  *
  * **起始锚定由两处冗余提供，别以为其中一处是装饰**：[HEADING_PATTERNS] 里的 `^`，以及
  * [isHeading] 用的 `Regex.matches()`（它本身就要求全串匹配）。实测：
@@ -24,6 +28,46 @@ package tech.illusion.inkspace.book
 object ChapterSplitter {
 
     private const val MAX_HEADING_LENGTH = 30
+
+    /**
+     * 卷标记（`第N集`）专属的长度上限，比 [MAX_HEADING_LENGTH] 宽一倍。
+     *
+     * ### 这条豁免的方向是逆的，先把这点说清楚
+     *
+     * 「集」是本次新加进编号模式的字符（见 [HEADING_PATTERNS] 里的卷标记那条），它**新引入**了
+     * "`第二集团军…` 这类正文短句被误切成章节"的风险；而本常量恰好只作用在这条新模式上，
+     * 也就是说**豁免放宽的正是最需要守卫的那个位置**。这不是一件自然的事，是一次交换：
+     *
+     * - 换来的：真实语料里 43 条位于 block 首行的卷标记，30 字上限会拒掉 3 条（实测长度 31/32/32），
+     *   放宽后 43 条全部识别。按本项目已确立的严重度排序（见 [SENTENCE_END_CHARS] 里对 `两` 漏切的
+     *   判断）**目录空洞比多一条假条目更糟**，所以方向上仍然接受。
+     * - 付出的：`第[数字]+集` 这条模式的误切窗口从 30 字扩到 60 字。真实语料里**没有**该形状的
+     *   正文，所以这份风险是**未测量**，不是零——由
+     *   `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading` 钉住。
+     *
+     * ### 60 是判断值，不是测量值
+     *
+     * **实测只给出下界**：被拒的 3 条是 31/32 字，这只证明 30 不够，给不出上界。把上限设成 32 就是
+     * 拿一个样本当普适下界——本项目在这个陷阱上栽过两次（`SPACING_TOLERANCE_PX` 的 0.6px、
+     * `PageRenderer.kt` 里那处刚清理掉的），不再犯。
+     *
+     * 60 的理由是形状而非数字：卷标记常把**卷名与首章名连写**（真实语料里就有一条形如
+     * `第四十七集<卷名>第三百二十三章<章名>` 的合法卷标记，「集」后连空格都没有），所以它的自然
+     * 长度是"两个标题之和"，给它 `2 × MAX_HEADING_LENGTH` 的额度。这个 2 倍是判断，将来若有更长的
+     * 真实样本出现，改的是这个判断，不是"再往上贴一格"。
+     *
+     * ### 一条**不能用**的收窄办法
+     *
+     * "要求「集」后必须跟分隔符"能把误切风险压回去，但上面那条无空格的合法卷标记会因此丢掉
+     * （真实语料实测存在），那是真实漏切，不用这招。
+     *
+     * ### 豁免范围刻意压到「集」一个字符
+     *
+     * `卷`/`篇` 同样是卷级词，直觉上"该一起豁免"，但它们的额度**一字未动**：裁决只覆盖「集」，
+     * 而放宽一条已在服役的模式需要它自己的实测支撑。将来若 `第N卷` 也观测到连写形态，把它从
+     * 章标记那条挪到卷标记这条是一行改动——但要带着自己的测量来。
+     */
+    private const val MAX_VOLUME_HEADING_LENGTH = MAX_HEADING_LENGTH * 2
 
     /**
      * 句末标点守卫：候选**首行**以这些字符结尾时一律不判为标题。
@@ -63,13 +107,29 @@ object ChapterSplitter {
      */
     private const val SUFFIX_DELIMITERS = """\s　·:：、．.\-—－（(\[〔【"""
 
+    /**
+     * 一条标题模式 + **它自己的**长度上限。
+     *
+     * 长度上限曾是单个 [MAX_HEADING_LENGTH] 管所有模式；卷标记需要额外额度
+     * （见 [MAX_VOLUME_HEADING_LENGTH]）后改成随模式携带。[maxLength] **刻意没有默认值**：
+     * 有默认值的话，将来新增一条模式会静默继承某个额度，而"这条模式该给多少字"正是最容易
+     * 想漏、且漏了以后没有任何症状（要么静默漏切、要么静默误切）的那个决定。
+     */
+    private class HeadingPattern(val regex: Regex, val maxLength: Int)
+
     private val HEADING_PATTERNS = listOf(
         // 编号标题：第X章/节/回/卷/篇
-        Regex("""^第[$NUMERALS]+[章节回卷篇].*$"""),
+        HeadingPattern(Regex("""^第[$NUMERALS]+[章节回卷篇].*$"""), MAX_HEADING_LENGTH),
+        // 卷标记：第X集。**单列一条不是为了好看，是因为它的长度额度不同**——合进上面那个字符类
+        // 就意味着把豁免顺手发给章/节/回/卷/篇，那五个并没有裁决支撑。见 MAX_VOLUME_HEADING_LENGTH。
+        HeadingPattern(Regex("""^第[$NUMERALS]+集.*$"""), MAX_VOLUME_HEADING_LENGTH),
         // 英文编号标题
-        Regex("""^chapter\s+\d+.*$""", RegexOption.IGNORE_CASE),
+        HeadingPattern(Regex("""^chapter\s+\d+.*$""", RegexOption.IGNORE_CASE), MAX_HEADING_LENGTH),
         // 无编号标题：楔子/序章/番外/后记 一类。后缀必须由分隔符引出，见 UNNUMBERED_WORDS 说明。
-        Regex("""^(?:$UNNUMBERED_WORDS)(?:[$NUMERALS]+)?(?:[$SUFFIX_DELIMITERS]+.*)?$"""),
+        HeadingPattern(
+            Regex("""^(?:$UNNUMBERED_WORDS)(?:[$NUMERALS]+)?(?:[$SUFFIX_DELIMITERS]+.*)?$"""),
+            MAX_HEADING_LENGTH,
+        ),
     )
 
     fun split(paragraphs: List<String>, fallbackParagraphsPerSection: Int = 200): List<Chapter> {
@@ -133,7 +193,8 @@ object ChapterSplitter {
      *
      * - [SENTENCE_END_CHARS] 的段级作用域曾是**设计出来的**，不是 bug 副作用：该守卫的 KDoc
      *   原话是"候选**段**以这些字符结尾时一律不判为标题"（那行已随本次收窄改为"候选首行"）。
-     *   [isHeading] 的守卫顺序是 判空/长度 → 句末 → 正则，
+     *   [isHeading] 当时的守卫顺序是 判空/长度 → 句末 → 正则（长度上限按模式分化后，现在的顺序是
+     *   判空 → 句末 → 长度+正则；这段论证的结论不受影响，24 字两种顺序下都过不了句末那道），
      *   所以对 `第一章讲的是风雪山神庙\n的故事，读起来很有意思。`（整段 24 字、末字 `。`）
      *   修复前**先短路在段级句末守卫上，正则根本没被求值**。整段失配也确实挡得住它，但那是
      *   第二道、后执行的机制。
@@ -154,7 +215,12 @@ object ChapterSplitter {
     private fun firstLineOf(raw: String): String = raw.trim().substringBefore('\n').trim()
 
     /**
-     * 三道通用守卫在模式匹配**之前**统一施加，因此对所有 [HEADING_PATTERNS] 等效生效。
+     * 判空与 [SENTENCE_END_CHARS] 在模式匹配**之前**统一施加，因此对所有 [HEADING_PATTERNS]
+     * 等效生效；长度上限**已移进循环内部**，按 [HeadingPattern.maxLength] 逐条施加。
+     *
+     * **长度检查必须留在 `regex.matches` 之前**（`&&` 的短路顺序是承重的）：本类会对每个段落的
+     * 首行求值，首行可以很长（真实语料实测最长 816 字），先按长度否掉能省下绝大多数正则求值。
+     * 反过来把 `matches` 写在前面不会改变结果，只是把热路径变慢。
      *
      * **入参不含 `\n`**——[firstLineOf] 只保证这一点，**不是**"保证单行"。差别是实在的：
      * Java 正则的 `.` 还会跳过 `\r`、`\u0085`(NEL)、`\u2028`(LS)、`\u2029`(PS)，而
@@ -174,9 +240,9 @@ object ChapterSplitter {
      * ChapterSplitterTest 中 `handles empty and blank paragraphs without crashing` 钉住。
      */
     private fun isHeading(line: String): Boolean {
-        if (line.isEmpty() || line.length > MAX_HEADING_LENGTH) return false
+        if (line.isEmpty()) return false
         if (line.last() in SENTENCE_END_CHARS) return false
-        return HEADING_PATTERNS.any { it.matches(line) }
+        return HEADING_PATTERNS.any { line.length <= it.maxLength && it.regex.matches(line) }
     }
 
     private fun fixedSections(total: Int, perSection: Int): List<Chapter> {

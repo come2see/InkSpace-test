@@ -397,4 +397,95 @@ class ChapterSplitterTest {
 
         assertEquals(listOf("第一章 甲"), chapters.map { it.title })
     }
+
+    /**
+     * 「集」是网文常见的卷级标记，与「第N章」在同一份平面文本里交替出现（真实语料实测：43 条
+     * 位于 block 首行的卷标记，加入前识别 0 条）。
+     *
+     * 第二组刻意**不带分隔符**：真实语料里存在把卷名与首章名直接连写的合法卷标记
+     * （形如 `第四十七集<卷名>第三百二十三章<章名>`）。所以"要求「集」后必须跟分隔符"这种
+     * 用来压低误切风险的收窄办法**不能用**——它会造成真实漏切。这一组就是看管这条结论的。
+     */
+    @Test
+    fun `splits on 第N集 volume headings`() {
+        val paragraphs = listOf(
+            "第一集 甲卷",
+            "正文",
+            "第四十七集乙卷第三百二十三章 丙",
+            "正文",
+        )
+
+        assertEquals(
+            "卷标记未被识别 ⇒ 整本书退化成固定分节的「第 N 节」",
+            listOf("第一集 甲卷", "第四十七集乙卷第三百二十三章 丙"),
+            ChapterSplitter.split(paragraphs).map { it.title },
+        )
+    }
+
+    /**
+     * 卷标记的长度额度是 `2 × MAX_HEADING_LENGTH`（见
+     * [ChapterSplitter.MAX_VOLUME_HEADING_LENGTH] 的 KDoc：60 是判断值，不是从实测的 31/32
+     * 拟合出来的）。这条用例把三个方向一起钉住：
+     *
+     * 1. 32 字的卷标记要放行——实测被 30 字上限拒掉的 3 条就是 31/32 字；
+     * 2. 同长的**章**标记仍要被拒——豁免不得漏给 `章/节/回/卷/篇`，那五个没有裁决支撑；
+     * 3. 卷标记的额度是有限的 60，不是无穷——60 放行、61 拒掉。
+     */
+    @Test
+    fun `volume headings get a longer length allowance than chapter headings`() {
+        val volume32 = "第四十七集" + "甲".repeat(27)
+        val chapter32 = "第四十七章" + "甲".repeat(27)
+        val volume60 = "第四十七集" + "甲".repeat(55)
+        val volume61 = "第四十七集" + "甲".repeat(56)
+
+        assertEquals(
+            "32 字的卷标记应由豁免额度放行（实测被 30 字上限拒掉的真实卷标记就是 31/32 字）",
+            listOf(volume32),
+            ChapterSplitter.split(listOf(volume32, "正文")).map { it.title },
+        )
+        assertEquals(
+            "豁免只给卷标记：同样 32 字的「第N章」仍应被 30 字上限拒掉，退回固定分节",
+            listOf("第 1 节"),
+            ChapterSplitter.split(listOf(chapter32, "正文")).map { it.title },
+        )
+        assertEquals(
+            "卷标记额度的上边界：恰好 60 字应当放行",
+            listOf(volume60),
+            ChapterSplitter.split(listOf(volume60, "正文")).map { it.title },
+        )
+        assertEquals(
+            "卷标记的额度是 60 而不是无穷：61 字应当被拒，退回固定分节",
+            listOf("第 1 节"),
+            ChapterSplitter.split(listOf(volume61, "正文")).map { it.title },
+        )
+    }
+
+    /**
+     * **已知局限，不是期望行为**——把「集」加进编号模式（为了认下 43 条真实卷标记）的代价：
+     * `第[数字]+集` 会命中「第二集团军……」这类正文短句，把它误切成卷标记。落进
+     * `KNOWN LIMITATION - hard-wrapped body text starting with a heading pattern is miscut`
+     * 的同一个家族：**宽松边界必须有测试看管**。
+     *
+     * ⚠️ **真实语料里没有这个形状的正文，所以这份风险是"未测量"，不是"零"。** 这条用例是本项目
+     * 目前对它唯一的度量——它测的是"行为如此"，不是"样本如此"。
+     *
+     * 第二组把**豁免自身**的代价也钉住：45 字的同形正文在 30 字额度下会被长度守卫拦住，是
+     * [ChapterSplitter.MAX_VOLUME_HEADING_LENGTH] 把误切窗口从 30 扩到 60 才放它进来的。
+     * 也就是说豁免**放宽的正是新引入风险的那个模式**，方向上是逆的（裁决已认），代价在这里可见。
+     */
+    @Test
+    fun `KNOWN LIMITATION - body text starting with 第N集 is miscut as a volume heading`() {
+        assertEquals(
+            "已知边界：「第二集团军…」这类正文被误切成卷标记",
+            listOf("第二集团军在拂晓时分发起了突击"),
+            ChapterSplitter.split(listOf("第二集团军在拂晓时分发起了突击", "正文")).map { it.title },
+        )
+
+        val body45 = "第二集团军" + "甲".repeat(40)
+        assertEquals(
+            "已知边界：45 字的同形正文只有在卷标记的 60 字额度下才会被误切（30 字额度会拦住它）",
+            listOf(body45),
+            ChapterSplitter.split(listOf(body45, "正文")).map { it.title },
+        )
+    }
 }
