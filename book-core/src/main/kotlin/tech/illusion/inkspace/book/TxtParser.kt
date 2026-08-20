@@ -3,6 +3,16 @@ package tech.illusion.inkspace.book
 import java.io.File
 
 /**
+ * 段落分隔符：一个换行、任意多个空白、再一个换行。
+ *
+ * ⚠️ **这里以前写的是 `Regex("\n\\s*\n")`，那是个平台相关的写法，已修。** `\s` 在 JDK 上是
+ * ASCII 口径、在 Android（ICU）上是 Unicode 口径，于是同一本书在两个平台上切出**不同的块数**，
+ * 而 [Anchor] 按 `blockIndex` 存。完整的实测、取舍与"故意不收哪些码位"见
+ * [REGEX_WHITESPACE_CODE_POINTS] 的 KDoc。**不要改回 `\s`**，也不要在本仓库任何正则里写 `\s`。
+ */
+private val BLANK_LINE_SEPARATOR = Regex("\n[" + REGEX_WHITESPACE_CLASS + "]*\n")
+
+/**
  * 纯文本解析器：文件 → 字符集探测 → 解码 → 分段 → 章节切分 → [ParsedBook]。
  *
  * @param maxFileSizeBytes 单本上限，超过即拒收，见 [MAX_FILE_SIZE_BYTES]。
@@ -168,10 +178,29 @@ class TxtParser(
      * 若哪天把这两行改成 Java 语义的 trim（或改用 `String.strip()`——那个按 Unicode 空白判定，
      * NUL 又不算了，与 Kotlin 一致），一段纯 NUL 会被 trim 成空串、被 filter 掉，于是纯 NUL
      * 文件的 `blocks` 变空——上面那条链子的措辞就要跟着改。**别把那句话当成普适的 Java 事实。**
+     *
+     * ### 两条空白口径，一条是平台相关的、另一条实测不是
+     *
+     * 本函数里有**两处**"什么算空白"的判断，来源不同，必须分开看：
+     *
+     * 1. **正则字符类**（[BLANK_LINE_SEPARATOR]）——曾经写作 `\s`，那是**平台相关**的：JDK 的
+     *    `\s` 是 ASCII 口径，Android（ICU）的 `\s` 按 Unicode 展开。同一本 5.9MB 真实语料在
+     *    两个平台上切出 39,466 与 39,467 块，差异源头是"一行只有全角空格"。已改成显式码位集合，
+     *    见 [REGEX_WHITESPACE_CODE_POINTS]。
+     * 2. **`trim()`**——它按 Kotlin 的 `Char.isWhitespace()` 判定，而那是
+     *    `Character.isWhitespace(c) || Character.isSpaceChar(c)`（**注意有第二项**，所以
+     *    U+00A0/U+2007/U+202F 这三个不换行空格在 `trim()` 眼里**是**空白，尽管
+     *    `Character.isWhitespace` 对它们返回 `false`）。这一支走的是平台的 Unicode 字符数据，
+     *    理论上两边同源。**Task 13 双平台实测确认它确实一致**（27 个候选码位逐个比对，JVM 21.0.8
+     *    与 emulator-5554 全同），所以 `trim()` 这条路径不需要显式化。这是实测结论，不是假设；
+     *    哨兵见 `PlatformWhitespaceVectors`。
+     *
+     * 两处口径**故意不完全相同**：正则类不收三个不换行空格（它们不该造成段落边界），而 `trim()`
+     * 收（一段只有 NBSP 的内容确实没有可读文字）。合并成一套会破坏其中一半的语义。
      */
     private fun splitParagraphs(text: String): List<String> {
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-        val byBlankLine = normalized.split(Regex("\n\\s*\n"))
+        val byBlankLine = normalized.split(BLANK_LINE_SEPARATOR)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (byBlankLine.size > 1) return byBlankLine

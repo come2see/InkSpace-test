@@ -19,6 +19,14 @@ android {
     }
     kotlinOptions { jvmTarget = "11" }
     buildFeatures { compose = true }
+
+    // 双平台一致性向量：与 `:book-core` 的 `test` 源集**共用同一份源码**。
+    // 这个跨模块 srcDir 是刻意的，不是偷懒——向量的价值全在"两边断的是同一个期望值"，
+    // 复制成两份就会各自漂移，而漂移的症状恰好是两套测试都全绿。
+    // 详见 ../book-core/src/crossPlatformTest/kotlin/.../PlatformWhitespaceVectors.kt 的 KDoc。
+    sourceSets.getByName("androidTest") {
+        kotlin.srcDir("../book-core/src/crossPlatformTest/kotlin")
+    }
 }
 
 configurations.all {

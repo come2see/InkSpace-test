@@ -104,8 +104,14 @@ object ChapterSplitter {
      * 无编号标题的后缀分隔符。含空白、间隔号、中英文冒号顿号句点、连接号，以及**左括号**
      * （`楔子（上）`、`序章(一)`、`楔子[上]` 是比 `楔子·雪夜` 更常见的写法）。右括号无需单列，
      * 由左括号引出后缀即可。
+     *
+     * ⚠️ **"空白"这一段以前写的是 `\s`，那是平台相关的写法，已修。** JDK 的 `\s` 是 ASCII
+     * 口径、Android（ICU）的按 Unicode 展开，于是 `楔子<NBSP>上` 这类标题**在设备上是章节、在
+     * JVM 上不是**。现在统一用 [REGEX_WHITESPACE_CLASS]。原先另有一个字面的全角空格
+     * `　`，它已被那个集合收编，所以从这里删掉了——**不是漏了**。
+     * 完整取舍见 [REGEX_WHITESPACE_CODE_POINTS] 的 KDoc。
      */
-    private const val SUFFIX_DELIMITERS = """\s　·:：、．.\-—－（(\[〔【"""
+    private val SUFFIX_DELIMITERS = REGEX_WHITESPACE_CLASS + """·:：、．.\-—－（(\[〔【"""
 
     /**
      * 一条标题模式 + **它自己的**长度上限。
@@ -123,8 +129,14 @@ object ChapterSplitter {
         // 卷标记：第X集。**单列一条不是为了好看，是因为它的长度额度不同**——合进上面那个字符类
         // 就意味着把豁免顺手发给章/节/回/卷/篇，那五个并没有裁决支撑。见 MAX_VOLUME_HEADING_LENGTH。
         HeadingPattern(Regex("""^第[$NUMERALS]+集.*$"""), MAX_VOLUME_HEADING_LENGTH),
-        // 英文编号标题
-        HeadingPattern(Regex("""^chapter\s+\d+.*$""", RegexOption.IGNORE_CASE), MAX_HEADING_LENGTH),
+        // 英文编号标题。**两处 shorthand 都不能用**：`\s` 与 `\d` 在 JDK 上是 ASCII 口径、
+        // 在 Android（ICU）上按 Unicode 展开——`\d` 在设备上等于 `\p{Nd}`，会命中全角数字
+        // `Chapter １` 与阿拉伯-印度数字，JVM 上不会。数字这里**刻意只收 ASCII**，与
+        // [NUMERALS]（它也不含全角数字）保持同一个立场；要放宽应当两处一起改并补语料。
+        HeadingPattern(
+            Regex("""^chapter[$REGEX_WHITESPACE_CLASS]+[0-9]+.*$""", RegexOption.IGNORE_CASE),
+            MAX_HEADING_LENGTH,
+        ),
         // 无编号标题：楔子/序章/番外/后记 一类。后缀必须由分隔符引出，见 UNNUMBERED_WORDS 说明。
         HeadingPattern(
             Regex("""^(?:$UNNUMBERED_WORDS)(?:[$NUMERALS]+)?(?:[$SUFFIX_DELIMITERS]+.*)?$"""),
@@ -223,10 +235,26 @@ object ChapterSplitter {
      * 反过来把 `matches` 写在前面不会改变结果，只是把热路径变慢。
      *
      * **入参不含 `\n`**——[firstLineOf] 只保证这一点，**不是**"保证单行"。差别是实在的：
-     * Java 正则的 `.` 还会跳过 `\r`、`\u0085`(NEL)、`\u2028`(LS)、`\u2029`(PS)，而
+     * 正则的 `.` 还会跳过 `\r`、`\u0085`(NEL)、`\u2028`(LS)、`\u2029`(PS)，而
      * [firstLineOf] 只按 `'\n'` 切，因此含这些字符的段落会带着行终止符进到这里 → 全部模式
-     * 失配 → 漏切。反过来 `\u000B`(VT) 与 `\u000C`(FF) 不算 Java 的行终止符，`.` 会匹配它们，
-     * 于是**匹配成功、[Chapter.title] 里带上控制字符**。两种后果都实测确认过。
+     * 失配 → 漏切。这五个码位**两个平台一致**。
+     *
+     * ⚠️ **但 `\u000B`(VT) 与 `\u000C`(FF) 是平台相关的，早先这里的措辞只对 JVM 成立，已更正。**
+     * 原文写的是"VT 与 FF 不算 Java 的行终止符，`.` 会匹配它们，于是**匹配成功、[Chapter.title]
+     * 里带上控制字符**"。Task 13 双平台实测：
+     *
+     * | 码位 | JVM 21.0.8 的 `.` | Android（emulator-5554，SDK 36）的 `.` |
+     * |---|---|---|
+     * | U+000B VT | 匹配 → 标题带控制字符 | **不匹配** → 整段失配、漏切 |
+     * | U+000C FF | 匹配 → 标题带控制字符 | **不匹配** → 整段失配、漏切 |
+     *
+     * ICU 把 VT/FF 也算作行终止符，JDK 不算。也就是说**同一个含 VT 的段落在两个平台上是两种
+     * 后果**，而生产平台是 Android 那一列。两条都由
+     * `PlatformWhitespaceContractTest.theJdkDotMatchesVerticalTabAndFormFeedOnThisPlatform`
+     * 与 `PlatformWhitespaceInstrumentedTest.theAndroidDotRejectsVerticalTabAndFormFeedOnThisPlatform`
+     * 各自钉住（**期望值刻意相反**——它们是口径快照，不是一致性哨兵）。
+     * 这不是待修缺陷：VT/FF 只能以**段内**字符的形式活到这里（`trim()` 认它们，两端会被剥掉），
+     * 真实中文 TXT 里近乎不存在。如实记下来，别再把 JVM 那一列当成普适事实。
      *
      * 经 `TxtParser` 这些情形不可达（`splitParagraphs` 会把 `\r\n`/`\r` 归一成 `\n`，其余
      * 行终止符在中文 TXT 里近乎不存在），但 [split] 是 public 且直接吃 `List<String>`，

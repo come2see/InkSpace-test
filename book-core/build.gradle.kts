@@ -25,6 +25,13 @@ kotlin {
     }
 }
 
+// `src/crossPlatformTest/kotlin` 里放的是**双平台一致性向量 + 断言体**，同一份源码被两个源集
+// 编译：这里的 `test`（纯 JVM），以及 `:book-android` 的 `androidTest`（设备）。
+// 共享而不是复制两份是承重的——那些向量的全部价值在于"两边断的是同一个期望值"。
+// 详见 book-core/src/crossPlatformTest/kotlin/.../PlatformWhitespaceVectors.kt 的 KDoc。
+// 改这里请同步改 book-android/build.gradle.kts 里那条同源的 srcDir。
+kotlin.sourceSets["test"].kotlin.srcDir("src/crossPlatformTest/kotlin")
+
 dependencies {
     implementation("com.github.albfernandez:juniversalchardet:2.4.0")
     testImplementation("junit:junit:4.13.2")
