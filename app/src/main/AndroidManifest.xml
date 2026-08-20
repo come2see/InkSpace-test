@@ -25,7 +25,7 @@
             <!-- Planar DefaultWindowContainer Configuration -->
 
             <!-- The unique name/id of a WindowContainer -->
-            <meta-data android:name="pico.spatial.windowcontainer.id" android:value="YourPlanarWindowContainer"/>
+            <meta-data android:name="pico.spatial.windowcontainer.id" android:value="inkspace.reader"/>
 
             <!-- Form/style of the WindowContainer
                 "0": Form.Automatic, a system default setting, set to Form.Planar currently (default)

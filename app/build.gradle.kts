@@ -59,6 +59,15 @@ dependencies {
     // 虽然 spatial-ui 的传递依赖里已经有它，仍显式声明：传递依赖的版本随 SDK 升级漂移，
     // 不该由它决定我们直接用的 API（与 :data 里同样的处理）。
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // AppRoot 的 ON_PAUSE 落盘用 androidx.lifecycle.compose.LocalLifecycleOwner。
+    // 与上面同理：spatial-ui 的传递依赖里已经有它（实测解析到 2.10.0），仍显式声明。
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
+    // AppGraph 调 InkSpaceDatabase.get()，而它的返回类型继承 RoomDatabase。:data 把
+    // room-runtime 声明为 implementation（不是 api），于是那个**父类型**不在这里的编译
+    // classpath 上，Kotlin 报 "Cannot access 'RoomDatabase' which is a supertype of
+    // 'InkSpaceDatabase'"。选择在这里补一份而不是把 :data 那条改成 api：改 api 会把整个
+    // Room 表面积暴露给所有依赖 :data 的模块，而这里真正需要的只是能看见那个父类型。
+    implementation("androidx.room:room-runtime:2.6.1")
 
     testImplementation(libs.junit)
     // ReaderViewModel 的状态机是纯逻辑（翻页边界、跨章、锚点定位、重排后保位），
