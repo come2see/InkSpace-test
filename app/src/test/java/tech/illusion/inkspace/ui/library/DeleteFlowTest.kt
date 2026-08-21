@@ -149,27 +149,56 @@ class DeleteFlowTest {
     // ── 文案 ────────────────────────────────────────────────────────────────────
 
     /**
-     * ★ spec §3.5 逐字要求的那句话：「删除确认文案需说明「卸载应用会一并清除书库」」。
+     * ★ 书籍那一支必须说清**后果**：副本会删、进度会丢、不可撤销。
      *
-     * 这条是把 spec 的一句文案要求变成**可执行**断言的最便宜办法 —— 否则它只是散文。
-     * 断言用**字面量**而不是 `DeleteText.UNINSTALL_WARNING`：拿常量去在拼了同一个常量的
-     * 串里找它，鉴别力为零（改常量取值时红集是空的）。
+     * ## 这条替代了原先的 `theBookDeletionMessageCarriesTheUninstallWarning`
+     *
+     * 那一条钉的是 spec §3.5 逐字要求的「卸载应用会一并清除书库。」。**用户在真机上看到确认框
+     * 之后要求删掉那句话**（删一本书时提示"卸载会清空整个书库"是不相干的恐吓），spec §3.5 已
+     * 标为撤回。断言**没有整条消失**：确认文案剩下的承重内容改由这一条与
+     * [theBookDeletionMessagePromisesNotToTouchTheUsersOwnFile] 接手 —— 否则删掉那句话的同时
+     * 会把"这支文案到底说了什么"整个变成散文。
+     *
+     * 断言用**字面量**而不是 `DeleteText` 常量：拿常量去在拼了同一个常量的串里找它，鉴别力为零
+     * （改常量取值时红集是空的）。
      */
     @Test
-    fun theBookDeletionMessageCarriesTheUninstallWarning() {
+    fun theBookDeletionMessageStatesTheConsequences() {
         val message = deleteConfirmMessage(bookTarget)
-        assertTrue("确认文案里没有那句卸载提示：$message", message.contains("卸载应用会一并清除书库"))
+        assertTrue("没说副本会删：$message", message.contains("副本"))
+        assertTrue("没说进度会丢：$message", message.contains("阅读进度"))
+        assertTrue("没说不可撤销：$message", message.contains("不可撤销"))
     }
 
     /**
-     * 失败卡那一支**不带**卸载提示：它删的不是书，那句话在这里不相干。
+     * ★ 书籍那一支**也**必须承诺不动用户的原文件。
      *
-     * 这条与上一条**必须成对**。只写上一条时，"把卸载提示无条件拼到两支上"这个写法红不了。
+     * 导入是**复制**进应用私有目录的，删除只删副本。用户不知道这一点 —— 他看到"这本书会被删掉"
+     * 时的默认假设是"我磁盘上那个文件要没了"。这一句是在拆掉那个假设。
+     *
+     * 与失败卡那一支的 [theFailureMessagePromisesNotToTouchTheUsersOwnFile] 是**两条**用例：
+     * 两支的措辞不同（书籍那支要在"副本会删"的对比里说，失败那支根本没有副本），
+     * 合成一条会让两支被迫共用一个字面量。
      */
     @Test
-    fun theFailureMessageDoesNotCarryTheUninstallWarning() {
-        val message = deleteConfirmMessage(failureTarget)
-        assertFalse("移除一条失败记录不该提卸载：$message", message.contains("卸载应用"))
+    fun theBookDeletionMessagePromisesNotToTouchTheUsersOwnFile() {
+        val message = deleteConfirmMessage(bookTarget)
+        assertTrue("没说清原文件不会被动：$message", message.contains("原文件不会被动"))
+    }
+
+    /**
+     * ★ 撤回后的**负向**哨兵：那句卸载提示**两支都不许再出现**。
+     *
+     * 这条是撤回本身的守卫。没有它，"把 `UNINSTALL_WARNING` 原样拼回去"这个写法红不了 ——
+     * 而用户明确要求删掉它。**两支一起钉**：原先只有失败那一支有否定断言，书籍那一支是肯定的，
+     * 所以撤回之后必须把书籍那一支也纳进来，否则回归只在失败支被拦住。
+     */
+    @Test
+    fun neitherMessageMentionsUninstallingTheApp() {
+        for (target in listOf<DeleteTarget>(bookTarget, failureTarget)) {
+            val message = deleteConfirmMessage(target)
+            assertFalse("用户已要求删掉那句卸载提示，它又回来了：$message", message.contains("卸载"))
+        }
     }
 
     /**

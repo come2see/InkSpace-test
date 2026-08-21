@@ -115,7 +115,25 @@ SMB 凭据存 `EncryptedSharedPreferences`，不明文入库。
 
 原书文件在导入时复制进应用私有目录，避免外部文件被删改导致书库失效。
 删除书籍 = 删副本 + 删该书划线/书签/进度；提供单本删除与多选批删，设置内显示总占用。
-删除确认文案需说明「卸载应用会一并清除书库」。
+
+> **⚠️ 下面这条删除确认文案要求已被用户撤回（2026-08-21）。** 保留原文并在下方记录撤回，
+> 因为"为什么不这么做"比一段干净的现状更有用（照 §7.2 的先例）。
+
+**原要求（已撤回）**：删除确认文案需说明「卸载应用会一并清除书库」。
+
+**撤回理由**：用户在真机上看到确认框之后判断这句话是**多余的噪音**。删**一本**书的时候提示
+"卸载会清空**整个**书库"是不相干的恐吓 —— 用户此刻要判断的只是"这一本删不删"，而卸载整个应用
+是另一件事、另一个时刻。那句话不帮任何决策，只让一个已经不可逆的操作显得更吓人。
+**用户的决定优先于 spec。**
+
+**更正后的文案**：书籍那一支只说四件事 —— 副本会删、阅读进度会丢、不可撤销、**设备上的原文件
+不会被动**；失败记录那一支说清"不动原文件、修好可重新导入"。两支都**不再提卸载**。
+
+原先钉那句话的两条断言（`theBookDeletionMessageCarriesTheUninstallWarning` 与
+`theFailureMessageDoesNotCarryTheUninstallWarning`）**没有整条消失**：改成钉剩下的承重内容
+（`theBookDeletionMessageStatesTheConsequences`、
+`theBookDeletionMessagePromisesNotToTouchTheUsersOwnFile`），并新增一条负向哨兵
+`neitherMessageMentionsUninstallingTheApp` 守住撤回本身 —— 否则"把那句话原样拼回去"红不了。
 
 ## 4. 排版与选区引擎
 

@@ -13,10 +13,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -29,14 +29,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.HorizontalDivider
+import com.pico.spatial.ui.design.Icon
+import com.pico.spatial.ui.design.IconButton
+import com.pico.spatial.ui.design.IconButtonDefaults
 import com.pico.spatial.ui.design.LinearProgressIndicator
 import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.R as SpatialDesignR
+import com.pico.spatial.ui.design.ScrollIndicator
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.menu.Menu
 import com.pico.spatial.ui.design.menu.MenuItem
@@ -72,22 +79,21 @@ object LibraryText {
     const val ALL_FAILED = "这次导入的文件都没能加进书库，原因见下面各条。"
 
     /**
-     * 卡片右上角那颗菜单按钮的字形。
+     * 卡片右上角那颗菜单按钮的无障碍描述。**不是**画在屏幕上的字。
      *
-     * ### 为什么是一个字符而不是矢量图标
+     * ## ⚠️ 撤回记录：这里曾经是一个字形常量 `MORE = "…"`
      *
-     * 仓库里**没有任何矢量图标资源**（Task 11 因此改用字形：`▸` 表目录、`✓` 表选中）。
-     * SpatialUI 的 `Icon` 需要一个 painter/资源，我们没有；自己画一个三点 `Canvas` 是
-     * "自制内置组件"，`spatial-ui-design-style` 明确要求优先用内置件与现成排版。
+     * 原先的论证是"仓库里没有任何矢量图标资源，SpatialUI 的 `Icon` 需要一个 painter，我们没有"，
+     * 于是取 U+2026 HORIZONTAL ELLIPSIS 画一个假图标（还论证了为什么不用三个 ASCII 句点、
+     * 为什么不用 U+22EF）。**那个前提是错的**：SpatialUI 自己带了 22 个图标，就在
+     * `design-6.0.0.aar` 的 `res/drawable/` 下，其中 `ic_sui_badge_ellipsis` 正是官方省略号。
+     * AAR 里**没有 `public.txt`** ⇒ 资源默认全部公开可引用。
      *
-     * 取 **U+2026 HORIZONTAL ELLIPSIS（`…`）** 而不是三个句点或 U+22EF：
-     * - 三个 ASCII 句点（`...`）在等宽以外的字体里间距不匀，且会被当成"未完待续"的文本；
-     * - U+22EF（`⋯`，数学用的居中省略号）在 CJK 字体里覆盖不稳，可能出豆腐块；
-     * - U+2026 是标点，任何带 CJK 的系统字体都有它。
-     *
-     * ⚠️ 它在真机上"看起来像不像一颗菜单按钮"**只能人工验**。哨兵状态：无。
+     * 所以字形方案整个撤回，改用官方图标。**别让下一个人以为字形是刻意选择** ——
+     * 它是"以为没有图标"的将就。同一份 drawable 清单里还有 `ic_sui_back_arrow_left`，
+     * 是阅读页那个文字 `‹` 的官方对应物（不在本轮范围内）。
      */
-    const val MORE = "…"
+    const val MORE_DESC = "更多操作"
 
     /** 菜单里的那一项。 */
     const val DELETE = "删除"
@@ -142,7 +148,8 @@ private val CoverPalette: List<Color> = listOf(
 private val CARD_CORNER = 12.dp
 private val COVER_CORNER = 10.dp
 private val CARD_WIDTH = 168.dp
-private val MENU_BUTTON = 32.dp
+/** `…` 菜单按钮的边长（视觉尺寸 == 热区）。40dp 是**判断值**，理由见 [MoreMenu] 的 KDoc。 */
+private val MENU_BUTTON = 40.dp
 
 /** 封面块的宽高比。2:3 是纸书封面的常见比例，一屏能排下更多列。 */
 private const val COVER_ASPECT = 2f / 3f
@@ -266,28 +273,48 @@ fun LibraryScreen(
                 if (state.allImportsFailed) {
                     Note(LibraryText.ALL_FAILED, secondary = false)
                 }
-                LazyVerticalGrid(
-                    // Adaptive 而不是 Fixed：面板宽度在空间里是用户可调的（窗口可拉伸），
-                    // 固定列数会在窄面板上把卡片压成一条。
-                    columns = GridCells.Adaptive(minSize = CARD_WIDTH),
-                    modifier = Modifier.fillMaxWidth().testTag(LibraryText.TAG_GRID),
-                    horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(24.dp),
-                ) {
-                    // 失败项在前：错误要用户动手，排在下面等于藏起来。
-                    items(state.failures, key = { it.failure.sourcePath }) { item ->
-                        FailureCard(
-                            item = item,
-                            onAskDelete = { flow = flow.asked(deleteTargetOf(item)) },
-                        )
+                // ★ 滚动条。用户原话：书库页要加滚动条。
+                //
+                // 网格本身一直能滚，但头显上**没有任何滚动提示** —— 用户既看不出"下面还有书"，
+                // 也没有可抓的把手。`ScrollIndicator` 是 SpatialUI 内置件
+                // （design 6.0.0 的 ScrollIndicator.kt，`LazyGridState` 那个重载在第 352 行）。
+                //
+                // ⚠️ 两个由签名决定的**硬约束**，不是风格选择：
+                // 1. 它是 `BoxScope` 的扩展函数 ⇒ 网格**必须**套在一个 `Box` 里，否则不可调用。
+                // 2. 状态要**外提**成 `rememberLazyGridState()` 并同时交给网格和指示器 ——
+                //    两边拿的必须是同一个实例，否则指示器读的是一个永不滚动的状态。
+                //
+                // `weight(1f)` 让这个 Box 正好是滚动视口：指示器默认 `alignment = CenterEnd`，
+                // 贴的是 Box 的右缘，Box 高度不等于视口时把手位置就会飘。
+                // 写法照用户那份参照实现里给网格用的那处（StoryPico MediaPickerSheet.kt:1130，
+                // `ScrollIndicator(state = gridState)`）。
+                val gridState = rememberLazyGridState()
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    LazyVerticalGrid(
+                        // Adaptive 而不是 Fixed：面板宽度在空间里是用户可调的（窗口可拉伸），
+                        // 固定列数会在窄面板上把卡片压成一条。
+                        columns = GridCells.Adaptive(minSize = CARD_WIDTH),
+                        modifier = Modifier.fillMaxSize().testTag(LibraryText.TAG_GRID),
+                        state = gridState,
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(24.dp),
+                    ) {
+                        // 失败项在前：错误要用户动手，排在下面等于藏起来。
+                        items(state.failures, key = { it.failure.sourcePath }) { item ->
+                            FailureCard(
+                                item = item,
+                                onAskDelete = { flow = flow.asked(deleteTargetOf(item)) },
+                            )
+                        }
+                        items(state.books, key = { it.book.id }) { row ->
+                            BookCard(
+                                row = row,
+                                onOpen = { onOpenBook(row) },
+                                onAskDelete = { flow = flow.asked(deleteTargetOf(row)) },
+                            )
+                        }
                     }
-                    items(state.books, key = { it.book.id }) { row ->
-                        BookCard(
-                            row = row,
-                            onOpen = { onOpenBook(row) },
-                            onAskDelete = { flow = flow.asked(deleteTargetOf(row)) },
-                        )
-                    }
+                    ScrollIndicator(state = gridState)
                 }
             }
         }
@@ -529,13 +556,68 @@ private fun FailureCard(item: LibraryItem.Failure, onAskDelete: () -> Unit) {
  * 备选方案（`AlertDialog` / `BasicSheet` / `IconButton` 三件套拼一个）**没有采用**：
  * 一项菜单开一个模态对话框，会让"删除"变成两层对话框（菜单 + 确认），交互变重。
  *
- * ## 为什么不用 `IconButton`
+ * ## ★ 改用 `IconButton` + 官方图标（原先是自排 `Box` + `…` 字形）
  *
- * `IconButton` 存在（`IconButton.kt`，签名已核实：
- * `IconButton(onClick, modifier, colors, size, shape, enabled, interactionSource, content)`），
- * 但它的内容槽期待一个 `Icon`，而我们**没有矢量图标资源**（见 [LibraryText.MORE]）。
- * 塞一个 `Text` 进 `IconButton` 会拿到按图标尺寸算的内边距，字被压。所以这里用一个自己排的
- * `Box` + `Text`，修饰符顺序照 `BookPickerSheet.CategoryItem`（真机验过的那一套）。
+ * 用户提了两条：`…` **不在按钮中间**、而且**颜色太浅看不出是按钮**。两条都由这次替换解决，
+ * 而**都不是**靠加魔法数字 offset。
+ *
+ * ### 「不在中间」的真正原因：`contentAlignment = Center` 没错，错的是被居中的东西
+ *
+ * 原代码已经有 `contentAlignment = Alignment.Center`，所以偏移不来自对齐。`…`（U+2026）是
+ * **基线对齐的标点**：字形本身贴在基线附近、字符盒上方留白远多于下方。`Text` 被居中的是
+ * **整个字符盒**（含那段留白），于是墨迹的视觉重心落在盒子中心**偏下**、看起来盒子偏上。
+ * 给 offset 只是拿一个判断值去抵一个字体度量值，换个字体就错。
+ *
+ * **换成 vector 之后这个问题从根上消失**：`ic_sui_badge_ellipsis` 的 viewBox 是 16×4，
+ * 三个 r=1.5 的圆点圆心在 (2,2)/(8,2)/(14,2) —— 墨迹**就是** viewBox 的几何中心，
+ * 居中 viewBox 等于居中墨迹。**所以这里没有、也不该有任何补偿 offset。**
+ *
+ * ### 尺寸：不会被拉伸，但也别指望它是正方形
+ *
+ * 图标原生 16dp×4dp（4:1 的扁条），按钮是正方形。**拉伸不是风险** —— `Icon` 内部走
+ * `.paint(painter, contentScale = ContentScale.Fit)`（Icon.kt 已核实），`Fit` 保比例，
+ * 圆点不会被压成椭圆。而且 `BasicButton` 把内容放进一个
+ * `Row(horizontalArrangement = spacedBy(gap, CenterHorizontally), verticalAlignment = CenterVertically)`，
+ * `BasicIconButton` 再套一层 `Box(propagateMinConstraints = true)`；该 Box 自身没有尺寸修饰符，
+ * 从 Row 拿到的 min 约束是 0，**所以图标按 intrinsic 16×4 渲染并被 Row 双向居中**，
+ * 不需要显式 size、也不需要 padding 去抵消约束传播。
+ *
+ * ### 颜色与"看起来像不像按钮"：直接吃 `IconButton` 的默认配色
+ *
+ * `labelSecondary` 是 `LabelUltradarkAlpha`（0xCC000000，八成不透明的黑）；这颗按钮压在
+ * **深色封面**（`CoverPalette` 全是中深饱和色）的右上角，黑上压黑 ⇒ 用户说的"太浅/看不见"
+ * 其实是"低对比"。换成 `labelPrimary`（0xFF000000，纯黑）**只会更黑**，方向是错的。
+ *
+ * `IconButtonDefaults.iconButtonColors()` 默认给的是
+ * `containerColor = fillPrimary`（`FillDarkerAlpha` = 0xFF282828，不透明深灰）+
+ * `contentColor = labelPrimaryLight`（`SubWhite100` = 纯白）。这**同时**解决两条：
+ * - **有底**了 —— 一颗实心深灰圆片，明确是可点的（同一封面上的书名字形也是白的，风格一致）；
+ * - **白色图标压深灰底**，对比度不再取决于底下是哪一格封面配色。
+ *
+ * 而且 `tint` 不用显式传：`BasicButton` 里 `ProvideContentColor(contentColor)` 已把
+ * `LocalContentColor` 设成 `labelPrimaryLight`，而 `Icon` 的 `tint` 默认就是
+ * `LocalContentColor.current`。图标 xml 里的 `fillColor="#ffffff"` 是占位，一定会被 tint 覆盖。
+ *
+ * ### 为什么现在改回 `IconButton`（当初弃用它的理由已失效）
+ *
+ * 当初的理由是"内容槽期待 `Icon`，而我们没有图标资源；塞 `Text` 会按图标尺寸算内边距、字被压"。
+ * **有了真图标，那个理由整个消失。** 换回内置件还顺带拿到：`.spatialHoverEffect(enabled)` +
+ * `.controllerHapticFeedback(interactionSource)`（Button.kt 的 `BasicButton` 里已核实自带，
+ * 所以这里**不再手工串**，手工串会变双重反馈）、`semantics { role = Role.Button }`、
+ * 以及按 `shape` 走的 `graphicsLayer` 裁剪（不必再自己 `clip` 在 hover 之前排序）。
+ * `spatial-ui-design-style` 要求优先内置件，这次是真能用了。
+ *
+ * ### 热区 40dp 是**判断值**，不是测量值
+ *
+ * 原来是 32dp。spec 里那句「手柄命中热区 ≥ 56dp」在 **§4.4**，说的是**选区拖拽手柄**
+ * （字符级选择的抗抖），**不是所有按钮的通用下限** —— 别把它当全局规则引。
+ * 这里取 40dp：对齐 `IconButtonDefaults.Small` 的 minHeight（设计系统自己认可的一档），
+ * 又不至于像 `Regular` 的 56dp 那样在 168dp 宽的卡片角上吃掉近三分之一 ——
+ * 卡片**自己**是可点的（点开书），菜单热区越大就越容易抢掉"打开这本书"的点击。
+ * 视觉尺寸与热区在这里**故意相等**：一个看不见的超大热区反而让用户猜不到边界在哪。
+ *
+ * ⚠️ 40dp 够不够、白图标压深灰圆片在真机上够不够醒目、以及"现在它看起来像不像一颗按钮"，
+ * **全都只能人工验**。哨兵状态：无。
  */
 @Composable
 private fun MoreMenu(
@@ -545,23 +627,18 @@ private fun MoreMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Box(modifier = modifier) {
-        Box(
-            modifier = Modifier
-                .size(MENU_BUTTON)
-                // 顺序照 BookPickerSheet.CategoryItem：clip 先，hover 高光才被圆角裁住。
-                .clip(RoundedCornerShape(MENU_BUTTON / 2))
-                .spatialHoverEffect()
-                .controllerHapticFeedback()
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() },
-                ) { open = true },
-            contentAlignment = Alignment.Center,
+        IconButton(
+            onClick = { open = true },
+            // 正方形热区 + 正圆。hover / haptic / 裁剪都由 IconButton 自带，见 KDoc。
+            size = IconButtonDefaults.iconButtonSize(MENU_BUTTON),
+            shape = RoundedCornerShape(MENU_BUTTON / 2),
         ) {
-            Text(
-                text = LibraryText.MORE,
-                color = PicoTheme.colorScheme.labelSecondary,
-                style = PicoTheme.typography.titleLarge,
+            Icon(
+                // ★ 官方省略号图标。nonTransitiveRClass=true（gradle.properties）⇒ 必须走
+                // **库自己的** R 类；用 app 的 R 会编译不过。
+                painter = painterResource(SpatialDesignR.drawable.ic_sui_badge_ellipsis),
+                contentDescription = LibraryText.MORE_DESC,
+                // tint 不传：LocalContentColor 已由 BasicButton 设成 labelPrimaryLight。
             )
         }
         if (open) {
@@ -589,11 +666,15 @@ private fun MoreMenu(
  * priority = WindowPriority.P0, isCenterInContainer = true)` ⇒ **模态、居中、自带材质与圆角**，
  * 所以这里同样不自己画底色。
  *
- * 文案不在这里拼，在 [deleteConfirmMessage] 里 —— 那是纯 JVM 可测的，而"卸载应用会一并清除
- * 书库"这句 spec 要求的话必须是一条**可执行**断言，不能是散文。
+ * 文案不在这里拼，在 [deleteConfirmMessage] 里 —— 那是纯 JVM 可测的，所以文案的承重内容
+ * （后果、"原文件不会被动"、以及"不再提卸载"这条撤回）都是**可执行**断言，不是散文。
  *
  * ⚠️ 两颗按钮的**顺序**：取消在左、删除在右。这是 PICO 的习惯（确认动作在右），
  * 但**没有哨兵**，也没在真机上比对过原生对话框 —— 哨兵状态：无。
+ *
+ * ⚠️ 删除那颗的**红色在真机上够不够醒目、白字压红底对比度够不够**同样**只能人工验** ——
+ * 哨兵状态：无。这里能证明的只有"取的是语义 token 而不是硬编码色"，那是代码层的事实；
+ * "看上去像不像危险操作"不是。
  */
 @Composable
 private fun DeleteConfirmDialog(
@@ -624,6 +705,21 @@ private fun DeleteConfirmDialog(
                 Button(
                     onClick = onConfirm,
                     modifier = Modifier.testTag(LibraryText.TAG_CONFIRM_DELETE),
+                    // ★ 危险色。用户看到实机效果后要求"删除按钮变成红色"。
+                    //
+                    // 用 PicoTheme 的**语义 token** `colorScheme.error` 而不是 Color.Red：
+                    // `error` 在 `defaultColorScheme` / `vibrantColorScheme` 里取
+                    // `ColorTokens.Default.SubRed100`（0xFFFF4D4D），而在 `systemColorScheme`
+                    // 里取 `R.color.pd_color_sub_red_100` —— 也就是说它跟着系统主题走。
+                    // 硬编码 Color.Red 在夜间主题下不会跟着变（已在 design-6.0.0-sources.jar 的
+                    // ColorScheme.kt / tokens/ColorTokens.kt 里核实）。
+                    //
+                    // 只覆盖 containerColor：`ButtonColors.copy` 用 `takeOrElse`，所以
+                    // contentColor 保持默认的 labelPrimaryLight（SubWhite100）—— 白字压红底，
+                    // 正是设计系统给"实心按钮"的那一对。
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PicoTheme.colorScheme.error,
+                    ),
                 ) { Text(text = DeleteText.CONFIRM) }
             }
         },
