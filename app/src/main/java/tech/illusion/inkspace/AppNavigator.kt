@@ -57,10 +57,10 @@ data class AppState(
  * ### 主机制 = [back] 的 flush + [gate] 的串行化
  *
  * 这是生产里**唯一实际发生**的换书路径，因为 `AppRoot` 只在 `state.reader == null` 的分支里
- * 组合 `DevShelfScreen`，而 [open] 的唯一发起点就在那里：
+ * 组合 `LibraryScreen`（Task 13 之前是 `DevShelfScreen`），而 [open] 的唯一发起点就在那里：
  *
  * ```
- * 读 A → 点"‹ 书架"（back() 清状态后 flush A）→ 书架 → 点 B（open(B) 在 gate 外排队）
+ * 读 A → 点"‹ 书库"（back() 清状态后 flush A）→ 书库 → 点 B（open(B) 在 gate 外排队）
  * ```
  *
  * [back] 先把 [AppState.reader] 置空（UI 立刻响应），再 flush 上一本。若此时另一次 [open] 能
@@ -153,8 +153,11 @@ class AppNavigator(
      *
      * ### ⚠️ 第 ② 步三件事的**顺序是承重的**，两条各自的理由
      *
-     * **`sniff` 必须在 `parse` 之前，否则"这不是文本文件"根本没人报。** `DevShelfScreen` 按
-     * **扩展名**筛 `.txt`、从不调 `sniff`，而本方法只在 `parse` **抛异常**时才设
+     * **`sniff` 必须在 `parse` 之前，否则"这不是文本文件"根本没人报。** M1 的 `DevShelfScreen`
+     * （Task 13 已删）按**扩展名**筛 `.txt`、从不调 `sniff`；Task 13 之后调用方换成了书库页，
+     * 它打开的是导入时已经 `sniff` 过的副本 —— 但**这道闸一步都不能省**，因为副本躺在
+     * `filesDir` 里可能被截断、被清空、或在 `libraryByRecentlyRead` 那一次发射之后消失
+     * （下面那段"真实可达"已经按新路径重写）。而本方法只在 `parse` **抛异常**时才设
      * [AppState.error]——`TxtParser.parse` 在这里**抛不出来**：探测器返回 null → 回落 UTF-8 →
      * `String(bytes, UTF_8)` 把不可解码字节换成 U+FFFD → 而 **U+0000 在 Kotlin 的 `trim()` 口径下
      * 不算空白字符**（这句话只在这个口径下成立——Java 的 `String.trim()` 会剥掉 NUL，结论相反；
@@ -172,9 +175,13 @@ class AppNavigator(
      * "为什么"，而 [tech.illusion.inkspace.book.BookParser.sniff] 的返回类型必须留成 `Boolean`
      * （M2 的导入通道要遍历候选解析器，那里 `false` 不是错误，见它的 KDoc）。所以拒收之后由
      * [whyItCannotBeOpened] **补一次分类**，否则用户点了一本刚被 `rm` 掉的书，看到的会是
-     * "它看起来不是纯文本文件（内容不像文字）"——而 spec 第 5 章要的恰恰是分类。这条路径在
-     * Task 12 的验收流程里**真实可达**：`DevShelfScreen` 列一次目录、用户再点，中间发生
-     * `adb push` / `rm` 是常事；一个空的 `.txt` 更是随手就能造出来。
+     * "它看起来不是纯文本文件（内容不像文字）"——而 spec 第 5 章要的恰恰是分类。
+     *
+     * ⚠️ **"真实可达"的理由在 Task 13 换了**（原来的理由已随 `DevShelfScreen` 失效）：
+     * 书库页拿的是 Room 里的 `filePath`，而**行的存在不保证文件的存在**。用户清了应用数据的
+     * 一部分、`filesDir/books` 下的副本被外部工具删掉、或者一次 `renameTo` 之后进程被杀，
+     * 都会留下"有卡片、没文件"的状态 ⇒ [BookFileMissingException] 这一支照旧可达。
+     * `import_failures` 那条路更直接：那张表的行本身就是"这个文件我们打不开"。
      *
      * 分类**故意放在 `sniff` 之后而不是之前**（"先自查 `isFile`/`length`，再问 `sniff`"是本轮
      * 先写后撤的写法）。两个理由：
@@ -235,11 +242,19 @@ class AppNavigator(
      * 所以显示名必须由调用方给。`:app` 的书库页给的是
      * [tech.illusion.inkspace.data.BookEntity.title]（`parseMeta` 在**源文件**上取的那个）。
      *
-     * ⚠️ 默认值 `file.nameWithoutExtension` **不是**那个已被删掉的
-     * `BookRepository.titleOrder` 默认值那种陷阱：对"文件名就是用户起的名字"的调用方
-     * （`DevShelfScreen` 列的是 `adb push` 上去的源文件）它是**正确**取值，不是"某个凑数的值"。
-     * 陷阱只发生在哈希命名的副本上，而那种副本**只从书库页来**，那里显式传 `title`。
-     * 哨兵：`theDisplayTitleComesFromTheCallerSoAHashNamedCopyDoesNotLeakHex`。
+     * ### ⚠️ 那个默认值的辩护在 Task 13 之后**不再成立**（如实记下，不要照旧引用）
+     *
+     * 早先这里写的是：默认值"不是 `BookRepository.titleOrder` 那种陷阱，因为对
+     * `DevShelfScreen` 这种'文件名就是用户起的名字'的调用方它是**正确**取值"。
+     * Task 13 删掉了 `DevShelfScreen`，于是**生产侧一个用默认值的调用方都没有了** ——
+     * 唯一的调用点（书库页）显式传 [tech.illusion.inkspace.ui.library.displayTitle]。
+     * 默认值现在**只服务测试夹具**，也就是说它已经退化成 `titleOrder` 那种形状：
+     * 第二个生产调用方漏传它，症状是"《3a5f…》"而**不是**编译错误。
+     *
+     * **本轮保留它**（删掉要改约二十处夹具调用，风险大于收益），但把这条记在这里：
+     * 谁加第二个 [open] 的调用点，请显式传 `displayTitle`；谁有余量，请把默认值删掉、
+     * 让夹具显式传。哨兵：`theDisplayTitleComesFromTheCallerSoAHashNamedCopyDoesNotLeakHex`
+     * （它钉的是"传了就用传的那个"，**不钉**"漏传会怎样"）。
      */
     suspend fun open(file: File, displayTitle: String = file.nameWithoutExtension) = gate.withLock {
         // ① 前向护栏：换书前 await 一次 flush。当前 UI 走不到，M2 会让它变成主路径。见类 KDoc。

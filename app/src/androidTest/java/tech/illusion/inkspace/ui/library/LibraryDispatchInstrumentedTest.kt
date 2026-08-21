@@ -63,6 +63,7 @@ class LibraryDispatchInstrumentedTest {
                 LibraryScreen(
                     state = libraryScreenState(rows),
                     onOpenBook = { dispatched = it },
+                    onImport = {},
                 )
             }
         }
@@ -101,6 +102,7 @@ class LibraryDispatchInstrumentedTest {
                 LibraryScreen(
                     state = libraryScreenState(items),
                     onOpenBook = { dispatched = it },
+                    onImport = {},
                 )
             }
         }
@@ -134,15 +136,19 @@ class LibraryDispatchInstrumentedTest {
 
         rule.setContent {
             PicoTheme {
-                LibraryScreen(state = libraryScreenState(items), onOpenBook = {})
+                LibraryScreen(
+                    state = libraryScreenState(items),
+                    onOpenBook = {},
+                    onImport = {},
+                )
             }
         }
 
         rule.onNodeWithText("broken.epub").assertExists()
         rule.onNodeWithText("不是支持的格式").assertExists()
-        rule.onNodeWithText("这次导入的文件都没能加进书库，原因见下面各条。").assertExists()
+        rule.onNodeWithText(LibraryText.ALL_FAILED).assertExists()
         // ★ 空态引导语**不许**出现 —— 出现了就是"空态吃掉错误"。
-        rule.onNodeWithText("还没有书。用导入按钮从设备里选一个 TXT 文件。").assertDoesNotExist()
+        rule.onNodeWithText(LibraryText.EMPTY).assertDoesNotExist()
     }
 
     private fun book(id: String, title: String) = BookEntity(

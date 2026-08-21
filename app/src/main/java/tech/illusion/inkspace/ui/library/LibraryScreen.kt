@@ -18,7 +18,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.HorizontalDivider
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
@@ -26,6 +28,38 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import tech.illusion.inkspace.data.BookRepository
 import tech.illusion.inkspace.data.LibraryItem
 import tech.illusion.inkspace.data.LibrarySort
+
+/**
+ * 书库页面向用户的字面量与 test tag，**集中一处**。形状照 `BookPickerText`（同样的理由：
+ * 把中文散在 composable 里会让 instrumented 用例**复制**同一个串，复制之后两边就能各自漂移）。
+ *
+ * ## ★ test tag 存在的理由：断言必须钉在**标识符**上，不能钉在字面文案上
+ *
+ * Task 12 之前，`AppRootWiringInstrumentedTest` 的分支哨兵写的是
+ * `onNodeWithText("书架（开发版）").assertDoesNotExist()`。Task 13 把那个占位页整体删掉之后，
+ * 那条断言会**平凡通过** —— 页面不在了，那句话当然不存在。这就是"绿而空"：
+ * 断言还在、还是绿的，而它守的东西已经没了。
+ *
+ * ⇒ 每一支分支各有一个**正向锚点**（`assertExists` 一个 tag），另一支的否定断言才有意义。
+ * tag 是生产常量，改文案不会让哨兵失效；删掉那一支渲染会让**正向**那条立刻变红。
+ */
+object LibraryText {
+    const val TITLE = "书库"
+    const val IMPORT = "导入"
+
+    /** 空态引导语。只在**一本书都没有、也没有失败项**时出现，见 [LibraryScreenState.Empty]。 */
+    const val EMPTY = "还没有书。用导入按钮从设备里选一个 TXT 文件。"
+
+    /** ★ 全部导入失败时的引导语。**不能**是空态那句，见 [libraryScreenState] 的 KDoc。 */
+    const val ALL_FAILED = "这次导入的文件都没能加进书库，原因见下面各条。"
+
+    // ── test tag ──────────────────────────────────────────────────────────────
+    /** 书库页整体。分支哨兵的正向锚点。 */
+    const val TAG_ROOT = "library-root"
+
+    /** 「导入」按钮。 */
+    const val TAG_IMPORT = "library-import"
+}
 
 /**
  * 书库页（**MVP 最小形态**）。
@@ -53,21 +87,42 @@ import tech.illusion.inkspace.data.LibrarySort
  * @param state 由 [libraryScreenState] 从 `BookRepository.library()` 的一次发射算出来。
  * @param onOpenBook 参数是 [LibraryItem.Book]（**带 `percent`**）而不是 `BookEntity`：
  *   调用方要的是"用户点了哪一行"，而行的身份包含它显示的进度。
+ * @param onImport 点「导入」。**没有默认值**，理由同 `BookRepository.titleOrder`：
+ *   给它一个 `{}` 默认值，接线时漏传就是一个"按钮点了没反应"的静默失败，
+ *   而**没有任何断言会红**（本页面在没有选择器的用例里照样渲染得出来）。
+ *   ⚠️ 本 composable **不弹选择器、不认识 `BookPickerSheet`** —— 它只报告"用户想导入"，
+ *   由 `AppRoot` 决定弹什么。这条分层与 `BookPickerSheet` 不认识导入器是对称的。
  */
 @Composable
 fun LibraryScreen(
     state: LibraryScreenState,
     onOpenBook: (LibraryItem.Book) -> Unit,
+    onImport: () -> Unit,
     opening: String? = null,
     error: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 32.dp)) {
-        Text(
-            text = "书库",
-            color = PicoTheme.colorScheme.labelPrimary,
-            style = PicoTheme.typography.titleLarge,
-        )
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag(LibraryText.TAG_ROOT)
+            .padding(horizontal = 48.dp, vertical = 32.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = LibraryText.TITLE,
+                color = PicoTheme.colorScheme.labelPrimary,
+                style = PicoTheme.typography.titleLarge,
+            )
+            Button(
+                onClick = onImport,
+                modifier = Modifier.testTag(LibraryText.TAG_IMPORT),
+            ) { Text(text = LibraryText.IMPORT) }
+        }
         Spacer(modifier = Modifier.height(16.dp))
         HorizontalDivider()
         Spacer(modifier = Modifier.height(16.dp))
@@ -85,15 +140,13 @@ fun LibraryScreen(
             // 画空态引导屏会在每次进页面时闪一句假话。
             LibraryScreenState.Loading -> Unit
 
-            LibraryScreenState.Empty -> Note(
-                "还没有书。用导入按钮从设备里选一个 TXT 文件。",
-            )
+            LibraryScreenState.Empty -> Note(LibraryText.EMPTY)
 
             is LibraryScreenState.Content -> {
                 // ★ 全部导入失败时的引导语。**不能**是"还没有书，去导入一本吧" ——
                 // 那会让一屏错误变成一个看起来完全正常的空态页。见 libraryScreenState 的 KDoc。
                 if (state.allImportsFailed) {
-                    Note("这次导入的文件都没能加进书库，原因见下面各条。", secondary = false)
+                    Note(LibraryText.ALL_FAILED, secondary = false)
                 }
                 LazyColumn(modifier = Modifier.fillMaxWidth()) {
                     // 失败项在前：错误要用户动手，排在下面等于藏起来。
@@ -118,15 +171,18 @@ fun LibraryScreen(
  * `BookDao.libraryByRecentlyRead` 的 KDoc；`[0.30, 0.42]` 三段时序由
  * `theProgressPercentReadByTheLibraryIsAFlowSoItUpdatesAfterTheFlushLands` 钉住。
  *
- * ### [LibraryTitleOrder] 在这里显式注入
+ * ### ⚠️ [LibraryTitleOrder] 的注入点**不在这里**（Task 12 的 KDoc 说反了，Task 13 实测更正）
  *
- * `BookRepository` 的 `titleOrder` **没有默认值**（Task 12 删掉了），所以漏掉它是编译错误。
- * 这就是那个"应用侧注入"的落点。
+ * 早先这段写的是"`titleOrder` 在这里显式注入 —— 漏掉它是编译错误"。**不成立**：`titleOrder`
+ * 是 `BookRepository` 的**构造参数**，不是 `library()` 的参数，所以本函数拿到的
+ * [repository] 早就带着它了。真正的注入点是 `AppGraph` 构造 `BookRepository` 的那一行。
+ * "漏掉是编译错误"这条性质本身是对的，只是它作用在 `AppGraph` 上，不在本文件。
  */
 @Composable
 fun LibraryScreen(
     repository: BookRepository,
     onOpenBook: (LibraryItem.Book) -> Unit,
+    onImport: () -> Unit,
     sort: LibrarySort = LibrarySort.RECENTLY_READ,
     opening: String? = null,
     error: String? = null,
@@ -137,6 +193,7 @@ fun LibraryScreen(
     LibraryScreen(
         state = libraryScreenState(items),
         onOpenBook = onOpenBook,
+        onImport = onImport,
         opening = opening,
         error = error,
         modifier = modifier,
