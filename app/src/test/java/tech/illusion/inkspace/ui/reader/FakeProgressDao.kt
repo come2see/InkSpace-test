@@ -42,4 +42,15 @@ class FakeProgressDao : ProgressDao {
         }
         return writes.lastOrNull { it.bookId == bookId } ?: seeded?.takeIf { it.bookId == bookId }
     }
+
+    /**
+     * [seeded] 也要清掉：它模拟"库里已有的存档行"，删除之后那一行不该还能被 [byBook] 读出来。
+     * 只清 [writes] 会让删除后的 `byBook` 返回 [seeded] —— 一个"删了还在"的假绿。
+     */
+    override suspend fun deleteByBook(bookId: String): Int {
+        val had = writes.any { it.bookId == bookId } || seeded?.bookId == bookId
+        writes.removeAll { it.bookId == bookId }
+        if (seeded?.bookId == bookId) seeded = null
+        return if (had) 1 else 0
+    }
 }

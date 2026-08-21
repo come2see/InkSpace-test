@@ -138,6 +138,10 @@ class AppRootWiringInstrumentedTest {
         }
 
         override suspend fun byBook(bookId: String): ProgressEntity? = rows[bookId]
+
+        /** 本文件没有用例走删除路径；实现它只为满足接口。 */
+        override suspend fun deleteByBook(bookId: String): Int =
+            if (rows.remove(bookId) != null) 1 else 0
     }
 
     private class FakeParser(private val book: ParsedBook) : BookParser {
@@ -174,6 +178,9 @@ class AppRootWiringInstrumentedTest {
             // titleOrder 没有默认值（Task 12 删了），所以这里必须显式注入 —— 生产侧的
             // 注入点是 AppGraph 构造 BookRepository 那一行。
             titleOrder = LibraryTitleOrder,
+            // progress 同样没有默认值（本轮加的删除功能要它清那一格待写值）。
+            // 这里的取值与生产一致：**同一个** ProgressRepository 实例，见 AppGraph 的 KDoc。
+            progress = ProgressRepository(db.progressDao()),
         )
         fixtureDir.mkdirs()
     }

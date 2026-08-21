@@ -295,6 +295,63 @@ class LibraryPresentationTest {
         assertEquals("100%", progressLabel(1.37f))
     }
 
+    // ---- 进度条与文本必须同源 ----
+
+    /**
+     * ★ **进度条的长度由文本上那个整数决定，不是由 `percent` 决定。**
+     *
+     * 卡片上同时有一条细条和一句百分比，它们说的是同一件事。分开算就会漂移，而最刺眼的漂移
+     * 正好在 100% 那个边界：[progressLabel] 把 `< 1f` 一律封顶 99（见
+     * [almostFinishedNeverClaimsOneHundredPercent]），若条子直接吃 `percent`，`0.999f` 会画出
+     * 一条**满**的条子配一句"99%" —— 一个没有任何报错的自相矛盾。
+     *
+     * 期望值是**字面量 `0.99f`**，不是 `whole / 100f` —— 两边引用同一个表达式的断言鉴别力为零。
+     *
+     * 变异对照（实测）：把 `fraction = whole / 100f` 换成 `fraction = clamped` ⇒ 本条红，
+     * 失败消息逐字见下面那句断言消息。
+     */
+    @Test
+    fun theBarIsDrivenByTheSameWholeNumberTheLabelShows() {
+        val almost = progressDisplay(0.999f)!!
+        assertEquals("99%", almost.label)
+        assertEquals("条子满了而文本说 99% —— 两者必须同源", 0.99f, almost.fraction, 0f)
+
+        // 另一格：四舍五入那一支上两者也要一致（0.567f ⇒ 57% ⇒ 0.57f，不是 0.567f）。
+        val rounded = progressDisplay(0.567f)!!
+        assertEquals("57%", rounded.label)
+        assertEquals(0.57f, rounded.fraction, 0f)
+    }
+
+    /** 真读完了：条子满、文本 100%。 */
+    @Test
+    fun aFinishedBookHasBothAFullBarAndAHundredPercent() {
+        val done = progressDisplay(1f)!!
+        assertEquals("100%", done.label)
+        assertEquals(1f, done.fraction, 0f)
+    }
+
+    /**
+     * `null` = 从未记录过进度 ⇒ **整格不画**（条子和文本都没有），与 `0f` 是两件事。
+     *
+     * 这条与 [neverReadShowsNothingWhileZeroPercentShowsZero] 是同一条性质在
+     * [progressDisplay] 上的复述 —— 保留是因为 `LibraryScreen` 现在判的是
+     * `progressDisplay(...) != null`，而那条老用例只覆盖 [progressLabel]。
+     */
+    @Test
+    fun aBookThatWasNeverReadHasNoProgressDisplayAtAll() {
+        assertNull(progressDisplay(null))
+        val atStart = progressDisplay(0f)!!
+        assertEquals("0%", atStart.label)
+        assertEquals(0f, atStart.fraction, 0f)
+    }
+
+    /** 条子的填充比例永远在 `0f..1f`：越界的 `percent` 不该画出一条越界的条子。 */
+    @Test
+    fun theBarFractionIsAlwaysWithinZeroToOne() {
+        assertEquals(0f, progressDisplay(-0.3f)!!.fraction, 0f)
+        assertEquals(1f, progressDisplay(1.37f)!!.fraction, 0f)
+    }
+
     // ---- 夹具 ----
 
     private fun book(

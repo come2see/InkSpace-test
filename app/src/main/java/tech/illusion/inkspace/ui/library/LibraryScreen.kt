@@ -1,29 +1,47 @@
 package tech.illusion.inkspace.ui.library
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.HorizontalDivider
+import com.pico.spatial.ui.design.LinearProgressIndicator
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.design.menu.Menu
+import com.pico.spatial.ui.design.menu.MenuItem
+import com.pico.spatial.ui.design.windows.AlertDialog
+import com.pico.spatial.ui.foundation.haptic.controllerHapticFeedback
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import tech.illusion.inkspace.data.BookRepository
 import tech.illusion.inkspace.data.LibraryItem
@@ -53,23 +71,108 @@ object LibraryText {
     /** ★ 全部导入失败时的引导语。**不能**是空态那句，见 [libraryScreenState] 的 KDoc。 */
     const val ALL_FAILED = "这次导入的文件都没能加进书库，原因见下面各条。"
 
+    /**
+     * 卡片右上角那颗菜单按钮的字形。
+     *
+     * ### 为什么是一个字符而不是矢量图标
+     *
+     * 仓库里**没有任何矢量图标资源**（Task 11 因此改用字形：`▸` 表目录、`✓` 表选中）。
+     * SpatialUI 的 `Icon` 需要一个 painter/资源，我们没有；自己画一个三点 `Canvas` 是
+     * "自制内置组件"，`spatial-ui-design-style` 明确要求优先用内置件与现成排版。
+     *
+     * 取 **U+2026 HORIZONTAL ELLIPSIS（`…`）** 而不是三个句点或 U+22EF：
+     * - 三个 ASCII 句点（`...`）在等宽以外的字体里间距不匀，且会被当成"未完待续"的文本；
+     * - U+22EF（`⋯`，数学用的居中省略号）在 CJK 字体里覆盖不稳，可能出豆腐块；
+     * - U+2026 是标点，任何带 CJK 的系统字体都有它。
+     *
+     * ⚠️ 它在真机上"看起来像不像一颗菜单按钮"**只能人工验**。哨兵状态：无。
+     */
+    const val MORE = "…"
+
+    /** 菜单里的那一项。 */
+    const val DELETE = "删除"
+
+    /** 失败卡菜单里的那一项。与书籍那一支**用词不同**，理由见 [deleteConfirmMessage]。 */
+    const val REMOVE_FAILURE = "移除这条记录"
+
     // ── test tag ──────────────────────────────────────────────────────────────
     /** 书库页整体。分支哨兵的正向锚点。 */
     const val TAG_ROOT = "library-root"
 
     /** 「导入」按钮。 */
     const val TAG_IMPORT = "library-import"
+
+    /** 封面墙（有内容时才存在）。空态/加载态下**不存在**，所以它也是一个正向锚点。 */
+    const val TAG_GRID = "library-grid"
+
+    /** 二次确认框。 */
+    const val TAG_CONFIRM = "library-delete-confirm"
+
+    /** 确认框里那颗真正执行删除的按钮。 */
+    const val TAG_CONFIRM_DELETE = "library-delete-confirm-yes"
 }
 
 /**
- * 书库页（**MVP 最小形态**）。
+ * 占位封面的配色表。
  *
- * ## 明确不做的（不是漏了）
+ * ## 为什么是自定义的一组色，而不是 `PicoTheme.colorScheme` 的 token
  *
- * 封面墙 / 占位封面、搜书 UI、排序 UI、分组、批量操作、重试按钮。MVP 的目标是
- * "导入 TXT → 能读 → 进度保存"拿给同事试用，列表 + 点开 + 显示进度就够了。
- * `BookRepository.library` 的 `sort` / `query` 两个参数**已经**支持排序与搜索，
- * 缺的只是驱动它们的控件 —— 那是后续任务，不是这里的缺陷。
+ * 主题 token 是**语义**色（`labelPrimary` / `fillSecondary` …），它们刻意互相接近 ——
+ * 那正是设计系统要的。但封面墙需要的恰好相反：六格要**互相分得开**，用户才能靠颜色在一屏
+ * 里认出某本书。拿语义 token 凑六格会得到六块差不多的灰。
+ *
+ * 取值沿 `InkPaper` 那条"纸质静默"的基调（spec §7.2）：低饱和、中低明度，配白字。
+ * **不叠 `Modifier.backgroundMaterial()`** —— §7.2 有一条真机推翻的记录：它不走 Compose 绘制、
+ * 由合成器按节点的**矩形边界**渲染、**没有 shape 参数**，所以会把圆角吃掉（阅读页栽过一次）。
+ * 卡片要圆角，所以封面块用 `background(color)` + `clip(RoundedCornerShape)` 自己画。
+ *
+ * ⚠️ 长度必须等于 [COVER_PALETTE_SIZE]（[coverPaletteIndex] 用它取模），由
+ * `theCoverPaletteHasExactlyAsManyColoursAsTheIndexRange` 钉住 —— 那条用例的期望值是
+ * 字面量 `6`，**不是** `COVER_PALETTE_SIZE`，否则两边引用同一个常量、鉴别力为零。
+ */
+private val CoverPalette: List<Color> = listOf(
+    Color(0xFF6E7B5E), // 苔绿
+    Color(0xFF8A6A52), // 陶土
+    Color(0xFF4F6272), // 石青
+    Color(0xFF7C5C6E), // 干玫瑰
+    Color(0xFF8A7A46), // 亚麻黄
+    Color(0xFF5E6B78), // 靛灰
+)
+
+private val CARD_CORNER = 12.dp
+private val COVER_CORNER = 10.dp
+private val CARD_WIDTH = 168.dp
+private val MENU_BUTTON = 32.dp
+
+/** 封面块的宽高比。2:3 是纸书封面的常见比例，一屏能排下更多列。 */
+private const val COVER_ASPECT = 2f / 3f
+
+/**
+ * 书库页：**`LazyVerticalGrid` 封面墙**（spec §7.5）。
+ *
+ * ```text
+ * ┌────────────────────────────────────────────────┐
+ * │ 书库                                    [导入] │
+ * │ ────────────────────────────────────────────── │
+ * │ ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐        │
+ * │ │ 失败 │  │  三 …│  │  红 …│  │  D  …│        │  ← 失败卡在前
+ * │ │  卡  │  │      │  │      │  │      │        │
+ * │ └──────┘  │      │  │      │  │      │        │
+ * │           └──────┘  └──────┘  └──────┘        │
+ * │            三体      红楼梦     Dune           │
+ * │            刘慈欣    曹雪芹                    │
+ * │            ▁▁▃ 37%   ▁▁▁▁▁ 4%                 │
+ * └────────────────────────────────────────────────┘
+ * ```
+ *
+ * ## 本轮做了什么、明确没做什么
+ *
+ * **做**：封面墙、占位封面（[coverPlaceholder]）、进度（[progressDisplay]）、
+ * 每张卡的 `…` 菜单与删除、**失败卡也能删**。
+ *
+ * **没做**（保持 MVP 范围，不是漏了）：搜书 UI、排序 UI、分组筛选、重试按钮、骨架屏、
+ * 多选批删。`BookRepository.library` 的 `sort` / `query` 两个参数**已经**支持排序与搜索，
+ * `delete` 也**已经**收一个集合，缺的只是驱动它们的控件。
  *
  * ## 三分：哪些能自动验、哪些只能人工验
  *
@@ -77,31 +180,46 @@ object LibraryText {
  *
  * | 层 | 覆盖什么 |
  * | --- | --- |
- * | **纯 JVM**（重心） | 空态/有书/有错误的判定、书名排序键、百分比换算与格式、书名与作者的回退。全部在 [libraryScreenState] / [LibraryTitleOrder] / [progressLabel] / [displayTitle] / [authorLabel] 里，本文件只是把它们画出来 |
- * | **instrumented** | 分派逻辑（点某一行会调到谁）。见 `LibraryDispatchInstrumentedTest` |
- * | **只能人工验** | 射线真的点得到卡片；字号、行距、留白的观感。**哨兵状态：无** |
+ * | **纯 JVM**（重心） | 空态/有书/有错误的判定、书名排序键、进度的文本**与条长同源**、占位封面的取字与配色（含代理对与 `Int.MIN_VALUE` 两个坑）、确认状态机与两支文案。全在 [libraryScreenState] / [LibraryTitleOrder] / [progressDisplay] / [coverPlaceholder] / [DeleteFlow] / [deleteConfirmMessage] 里 |
+ * | **instrumented** | 分派逻辑（点某一格会调到谁）。见 `LibraryDispatchInstrumentedTest`。⚠️ 它验的是**分派**，不是真机空间输入链路 |
+ * | **只能人工验** | 射线真的点得到卡片和那颗 `…`；`Menu` 弹层的落位；`…` 看起来像不像按钮；配色好不好看；字号/行距/留白的观感。**哨兵状态：无** |
  *
  * 本 composable 刻意**不含任何判定**：它接一个已经判好的 [LibraryScreenState]。
  * 每加一个 `if`，就有一格从上面第一行掉到第三行去。
  *
+ * ## ⚠️ 这块面板的底色仍是**窗口容器自己的** `Material.Regular`
+ *
+ * `AndroidManifest` 里 `pico.spatial.windowcontainer.materialbackground = 1`，而本页面
+ * 从未画过背景 —— 真机截图里"整块灰、四角圆"就是这么来的，不是我们画了灰色。阅读页已经
+ * 改成自己画 `LocalInkPaper.background`（`ReaderChrome` 的 KDoc 记了因果），书库页**本轮
+ * 不动**：磨砂底 + 六色封面块看起来是自洽的，而改它会连带要重定 `PicoTheme` 那些 token
+ * 在纸底上的对比度。⚠️ **哨兵状态：无**（背景是绘制，语义树里没有它）。
+ *
  * @param state 由 [libraryScreenState] 从 `BookRepository.library()` 的一次发射算出来。
  * @param onOpenBook 参数是 [LibraryItem.Book]（**带 `percent`**）而不是 `BookEntity`：
- *   调用方要的是"用户点了哪一行"，而行的身份包含它显示的进度。
+ *   调用方要的是"用户点了哪一格"，而格的身份包含它显示的进度。
  * @param onImport 点「导入」。**没有默认值**，理由同 `BookRepository.titleOrder`：
  *   给它一个 `{}` 默认值，接线时漏传就是一个"按钮点了没反应"的静默失败，
  *   而**没有任何断言会红**（本页面在没有选择器的用例里照样渲染得出来）。
- *   ⚠️ 本 composable **不弹选择器、不认识 `BookPickerSheet`** —— 它只报告"用户想导入"，
- *   由 `AppRoot` 决定弹什么。这条分层与 `BookPickerSheet` 不认识导入器是对称的。
+ *   ⚠️ 本 composable **不弹选择器、不认识 `BookPickerSheet`** —— 它只报告"用户想导入"。
+ * @param onDelete 用户已经**二次确认**过要删的那一项。同样**没有默认值**，理由更硬：
+ *   删除是不可逆的，一个 `{}` 默认值意味着"确认框弹了、点了删除、什么也没发生"，
+ *   而用户会以为删掉了。⚠️ 传进来的时候确认已经做完了 —— 本 composable 负责问，
+ *   调用方负责删，别在调用方再问一次。
  */
 @Composable
 fun LibraryScreen(
     state: LibraryScreenState,
     onOpenBook: (LibraryItem.Book) -> Unit,
     onImport: () -> Unit,
+    onDelete: (DeleteTarget) -> Unit,
     opening: String? = null,
     error: String? = null,
     modifier: Modifier = Modifier,
 ) {
+    // 二次确认的那一格。形状照 PickerState：不可变值 + `flow = flow.xxx()`。
+    var flow by remember { mutableStateOf(DeleteFlow()) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -148,15 +266,45 @@ fun LibraryScreen(
                 if (state.allImportsFailed) {
                     Note(LibraryText.ALL_FAILED, secondary = false)
                 }
-                LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                LazyVerticalGrid(
+                    // Adaptive 而不是 Fixed：面板宽度在空间里是用户可调的（窗口可拉伸），
+                    // 固定列数会在窄面板上把卡片压成一条。
+                    columns = GridCells.Adaptive(minSize = CARD_WIDTH),
+                    modifier = Modifier.fillMaxWidth().testTag(LibraryText.TAG_GRID),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(24.dp),
+                ) {
                     // 失败项在前：错误要用户动手，排在下面等于藏起来。
-                    items(state.failures, key = { it.failure.sourcePath }) { FailureRow(it) }
+                    items(state.failures, key = { it.failure.sourcePath }) { item ->
+                        FailureCard(
+                            item = item,
+                            onAskDelete = { flow = flow.asked(deleteTargetOf(item)) },
+                        )
+                    }
                     items(state.books, key = { it.book.id }) { row ->
-                        BookRow(row = row, onOpen = { onOpenBook(row) })
+                        BookCard(
+                            row = row,
+                            onOpen = { onOpenBook(row) },
+                            onAskDelete = { flow = flow.asked(deleteTargetOf(row)) },
+                        )
                     }
                 }
             }
         }
+    }
+
+    // 二次确认。删除不可逆 ⇒ 必须问一次（spec §3.5）。
+    flow.pending?.let { target ->
+        DeleteConfirmDialog(
+            target = target,
+            onCancel = { flow = flow.dismissed() },
+            onConfirm = {
+                // 取出并清空，见 DeleteFlow.confirmed 的 KDoc（第二下点击拿不到目标）。
+                val (next, confirmed) = flow.confirmed()
+                flow = next
+                confirmed?.let(onDelete)
+            },
+        )
     }
 }
 
@@ -167,9 +315,16 @@ fun LibraryScreen(
  *
  * `AppNavigator.back()` 是"先清状态、后 flush"，所以书库页重组时上一本的 flush 还没落盘。
  * 一次性读拿到的必然是**上一个 flush 周期（10 秒）**的旧百分比，症状是"读了 5 分钟退回书库，
- * 进度环显示 5 分钟前的位置"——**看起来像进度没保存**。完整论证见
+ * 进度显示 5 分钟前的位置"——**看起来像进度没保存**。完整论证见
  * `BookDao.libraryByRecentlyRead` 的 KDoc；`[0.30, 0.42]` 三段时序由
  * `theProgressPercentReadByTheLibraryIsAFlowSoItUpdatesAfterTheFlushLands` 钉住。
+ *
+ * ### 删除之后**不需要**任何刷新
+ *
+ * `delete` 动的是 `books` / `progress` / `import_failures` 三张表，而
+ * `libraryByRecentlyRead` JOIN 了前两张、`allAsFlow` 观察第三张 ⇒ Room 的
+ * `InvalidationTracker` 会让这个 `Flow` 自己再发一次，卡片就消失了。这条与"导入之后卡片
+ * 自己出现"是同一个机制（见 `AppRoot` 的 KDoc："没有任何一步是刷新"）。
  *
  * ### ⚠️ [LibraryTitleOrder] 的注入点**不在这里**（Task 12 的 KDoc 说反了，Task 13 实测更正）
  *
@@ -183,6 +338,7 @@ fun LibraryScreen(
     repository: BookRepository,
     onOpenBook: (LibraryItem.Book) -> Unit,
     onImport: () -> Unit,
+    onDelete: (DeleteTarget) -> Unit,
     sort: LibrarySort = LibrarySort.RECENTLY_READ,
     opening: String? = null,
     error: String? = null,
@@ -194,6 +350,7 @@ fun LibraryScreen(
         state = libraryScreenState(items),
         onOpenBook = onOpenBook,
         onImport = onImport,
+        onDelete = onDelete,
         opening = opening,
         error = error,
         modifier = modifier,
@@ -201,71 +358,276 @@ fun LibraryScreen(
 }
 
 /**
- * 一本书。**显示名走 [displayTitle]**，不是 `book.filePath` 的文件名 —— 后者是内容哈希，
- * 见 [displayTitle] 的 KDoc。
+ * 一格：占位封面 + 书名 + 作者 + 进度 + 右上角的 `…`。
+ *
+ * 修饰符顺序照 `BookPickerSheet` / StoryPico 的 `MediaPickerSheet`（都在 PICO 真机上验过）：
+ * `clip → spatialHoverEffect → controllerHapticFeedback → background → clickable → padding`。
+ * 顺序不是风格问题 —— `clip` 在 `spatialHoverEffect` **之前**，hover 的高光才会被圆角裁住；
+ * `clickable` 在 `padding` 之前，padding 那一圈才不会变成可点区。
+ *
+ * `indication = null`：hover 高光由 `spatialHoverEffect` 给，再叠一层 ripple 会双重反馈。
+ *
+ * ⚠️ **`…` 那颗按钮必须在整格 `clickable` 的外面**（这里靠 `Box` 里的层叠实现），
+ * 否则点菜单会**同时**打开这本书。这一条只能人工验 —— 哨兵状态：无。
  */
 @Composable
-private fun BookRow(row: LibraryItem.Book, onOpen: () -> Unit) {
+private fun BookCard(
+    row: LibraryItem.Book,
+    onOpen: () -> Unit,
+    onAskDelete: () -> Unit,
+) {
+    val cover = coverPlaceholder(row.book)
     val author = authorLabel(row.book.author)
-    val progress = progressLabel(row.percent)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .spatialHoverEffect()
-            .clickable(onClick = onOpen)
-            .padding(vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
+    val progress = progressDisplay(row.percent)
+
+    Box {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(CARD_CORNER))
+                .spatialHoverEffect()
+                .controllerHapticFeedback()
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                    onClick = onOpen,
+                )
+                .padding(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(COVER_ASPECT)
+                    // clip 在 background 之前：颜色块要被圆角裁住。**不叠 backgroundMaterial**，
+                    // 它没有 shape 参数、按矩形边界渲染，会把这个圆角吃掉。见 CoverPalette 的 KDoc。
+                    .clip(RoundedCornerShape(COVER_CORNER))
+                    .background(CoverPalette[cover.paletteIndex]),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = cover.glyph,
+                    color = Color.White,
+                    style = PicoTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             Text(
+                // ★ displayTitle 而不是 filePath 的文件名 —— 后者是内容哈希，见它的 KDoc。
                 text = displayTitle(row.book),
                 color = PicoTheme.colorScheme.labelPrimary,
                 style = PicoTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             if (author != null) {
                 Text(
                     text = author,
                     color = PicoTheme.colorScheme.labelSecondary,
                     style = PicoTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            // progress == null ⇒ 从未记录过进度，这一格**不画** —— 与 "0%" 是两件事，
+            // 见 progressDisplay 的 KDoc。
+            if (progress != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { progress.fraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = progress.label,
+                    color = PicoTheme.colorScheme.labelTertiary,
+                    style = PicoTheme.typography.bodyMedium,
                 )
             }
         }
-        // progress == null ⇒ 从未记录过进度，这一格**不画** —— 与 "0%" 是两件事，
-        // 见 progressLabel 的 KDoc。
-        if (progress != null) {
-            Spacer(modifier = Modifier.width(16.dp))
+        MoreMenu(
+            itemLabel = LibraryText.DELETE,
+            onSelect = onAskDelete,
+            modifier = Modifier.align(Alignment.TopEnd),
+        )
+    }
+}
+
+/**
+ * 一格导入失败。
+ *
+ * 上屏的是 `failure.reason`（面向用户的中文一句话）；`reasonClass` **不上屏**
+ * ——它是给统计与重试策略比较用的，见 `ImportFailureEntity` 的 KDoc。
+ *
+ * 本轮**没有重试按钮**（MVP 范围外）。但**有移除**：Task 12 之前这张卡一旦出现就一直挂着，
+ * 用户没有任何办法清掉它 —— 用户原话里"也没有删除"这句话对错误卡同样成立。
+ *
+ * 整格**不可点**（点它没有目的地），所以这里没有 `clickable`；唯一的交互是右上角那颗 `…`。
+ */
+@Composable
+private fun FailureCard(item: LibraryItem.Failure, onAskDelete: () -> Unit) {
+    Box {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(CARD_CORNER))
+                .background(PicoTheme.colorScheme.fillTertiary)
+                .padding(12.dp),
+        ) {
             Text(
-                text = progress,
+                text = item.failure.fileName,
+                color = PicoTheme.colorScheme.labelPrimary,
+                style = PicoTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = item.failure.reason,
                 color = PicoTheme.colorScheme.labelSecondary,
                 style = PicoTheme.typography.bodyMedium,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+        MoreMenu(
+            itemLabel = LibraryText.REMOVE_FAILURE,
+            onSelect = onAskDelete,
+            modifier = Modifier.align(Alignment.TopEnd),
+        )
+    }
+}
+
+/**
+ * 那颗 `…` 与它弹出的菜单。
+ *
+ * ## ★ 用 `Menu` + `MenuItem`，**已在 sources jar 里核实**
+ *
+ * 派发要求核实"SpatialUI 6.0.0 有没有 `DropdownMenu` 之类的"。核实结果（读
+ * `~/.gradle/caches/.../com.pico.spatial.ui/design/6.0.0/…/design-6.0.0-sources.jar`）：
+ *
+ * - **没有** `DropdownMenu` 这个名字。
+ * - **有** `com.pico.spatial.ui.design.menu.Menu` 与 `.MenuItem`（`menu/Menu.kt`、
+ *   `menu/MenuItem.kt`），另有 `SubMenu`、`BasicMenuItem`、`rememberMenuPositionProvider`。
+ *   `Menu` 的 KDoc 第一句逐字写着 "A dropdown menu is a compact way of displaying multiple
+ *   choices. It appears upon interaction with an element (such as an icon or button)" ——
+ *   它就是这里要的东西，名字不叫 DropdownMenu 而已。
+ * - `Menu` 走 `SpatialDialogAsPopup`，`SpatialWindowProperties(cornerRadius = …,
+ *   material = Material.Thick, layerType = LayerType.Level22)` ⇒ **它自己是一个独立空间窗口，
+ *   圆角与材质由窗口给**。所以这里不需要（也不应该）自己画底色或圆角 —— 与 `BasicSheet`
+ *   同一个形状（Task 11 核实过 `BasicSheet` 自带材质与圆角）。
+ * - `MenuItem` 内部**已经**串了 `.spatialHoverEffect().controllerHapticFeedback(
+ *   interactionSource = interactionSource)`（读它的源码确认）⇒ 菜单项的手感由组件给，
+ *   这里再叠一层是双重反馈。**那颗 `…` 按钮**要自己叠，因为它是我们画的。
+ * - `Menu` 的定位由 `rememberMenuPositionProvider()` 默认给（`alignStart` + `below`），
+ *   而它"用父布局的位置定位自己"，所以这个 `Box` 就是锚点。⚠️ 落位在真机上对不对
+ *   **只能人工验** —— 哨兵状态：无。
+ *
+ * 备选方案（`AlertDialog` / `BasicSheet` / `IconButton` 三件套拼一个）**没有采用**：
+ * 一项菜单开一个模态对话框，会让"删除"变成两层对话框（菜单 + 确认），交互变重。
+ *
+ * ## 为什么不用 `IconButton`
+ *
+ * `IconButton` 存在（`IconButton.kt`，签名已核实：
+ * `IconButton(onClick, modifier, colors, size, shape, enabled, interactionSource, content)`），
+ * 但它的内容槽期待一个 `Icon`，而我们**没有矢量图标资源**（见 [LibraryText.MORE]）。
+ * 塞一个 `Text` 进 `IconButton` 会拿到按图标尺寸算的内边距，字被压。所以这里用一个自己排的
+ * `Box` + `Text`，修饰符顺序照 `BookPickerSheet.CategoryItem`（真机验过的那一套）。
+ */
+@Composable
+private fun MoreMenu(
+    itemLabel: String,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .size(MENU_BUTTON)
+                // 顺序照 BookPickerSheet.CategoryItem：clip 先，hover 高光才被圆角裁住。
+                .clip(RoundedCornerShape(MENU_BUTTON / 2))
+                .spatialHoverEffect()
+                .controllerHapticFeedback()
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                ) { open = true },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = LibraryText.MORE,
+                color = PicoTheme.colorScheme.labelSecondary,
+                style = PicoTheme.typography.titleLarge,
+            )
+        }
+        if (open) {
+            Menu(onDismissRequest = { open = false }) {
+                MenuItem(
+                    title = { Text(text = itemLabel) },
+                    onClick = {
+                        // 先关菜单再上报：菜单是独立 window，留着它会挡在确认框前面。
+                        open = false
+                        onSelect()
+                    },
+                )
+            }
         }
     }
 }
 
 /**
- * 一条导入失败。
+ * 二次确认。**删除不可逆 ⇒ 必须问一次**（spec §3.5，用户明确点名的验收条件）。
  *
- * 上屏的是 `failure.reason`（面向用户的中文一句话）；`reasonClass` **不上屏**
- * ——它是给统计与重试策略比较用的，见 `ImportFailureEntity` 的 KDoc。
+ * 用 SpatialUI 的 `AlertDialog`（`windows/AlertDialog.kt`，签名已核实：
+ * `AlertDialog(modifier, cornerRadius, properties, onDismissRequest, icon, title, content,
+ * buttons, orientation, padding, followViewpoints)`）。它内部走 `BasicAlertDialog` →
+ * `SpatialDialogDelegate`，`SpatialWindowProperties(material = Material.Thick, isModal = true,
+ * priority = WindowPriority.P0, isCenterInContainer = true)` ⇒ **模态、居中、自带材质与圆角**，
+ * 所以这里同样不自己画底色。
  *
- * 本轮**没有重试按钮**（MVP 范围外）。`sourcePath` 已经持久化，重试是后续任务；
- * 现在的要求只是"错误可见"。
+ * 文案不在这里拼，在 [deleteConfirmMessage] 里 —— 那是纯 JVM 可测的，而"卸载应用会一并清除
+ * 书库"这句 spec 要求的话必须是一条**可执行**断言，不能是散文。
+ *
+ * ⚠️ 两颗按钮的**顺序**：取消在左、删除在右。这是 PICO 的习惯（确认动作在右），
+ * 但**没有哨兵**，也没在真机上比对过原生对话框 —— 哨兵状态：无。
  */
 @Composable
-private fun FailureRow(item: LibraryItem.Failure) {
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
-        Text(
-            text = item.failure.fileName,
-            color = PicoTheme.colorScheme.labelPrimary,
-            style = PicoTheme.typography.bodyLarge,
-        )
-        Text(
-            text = item.failure.reason,
-            color = PicoTheme.colorScheme.labelSecondary,
-            style = PicoTheme.typography.bodyMedium,
-        )
-    }
+private fun DeleteConfirmDialog(
+    target: DeleteTarget,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        modifier = Modifier.testTag(LibraryText.TAG_CONFIRM),
+        onDismissRequest = onCancel,
+        title = {
+            Text(
+                text = deleteConfirmTitle(target),
+                style = PicoTheme.typography.titleLarge,
+                color = PicoTheme.colorScheme.labelPrimary,
+            )
+        },
+        content = {
+            Text(
+                text = deleteConfirmMessage(target),
+                style = PicoTheme.typography.bodyMediumMultiline,
+                color = PicoTheme.colorScheme.labelSecondary,
+            )
+        },
+        buttons = {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = onCancel) { Text(text = DeleteText.CANCEL) }
+                Button(
+                    onClick = onConfirm,
+                    modifier = Modifier.testTag(LibraryText.TAG_CONFIRM_DELETE),
+                ) { Text(text = DeleteText.CONFIRM) }
+            }
+        },
+    )
 }
 
 @Composable
@@ -283,3 +645,9 @@ private fun Note(text: String, secondary: Boolean = true) {
         Spacer(modifier = Modifier.height(12.dp))
     }
 }
+
+/**
+ * 配色表长度必须与 [COVER_PALETTE_SIZE] 一致。**内部可见，只为让那条用例能看到它**
+ * —— 配色表本身是 `private`（绘制细节），但"它有几格"是一条判定层的不变量。
+ */
+internal val coverPaletteSizeForTest: Int get() = CoverPalette.size

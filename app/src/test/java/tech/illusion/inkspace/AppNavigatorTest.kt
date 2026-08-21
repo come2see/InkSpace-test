@@ -124,6 +124,17 @@ class AppNavigatorTest {
         }
 
         override suspend fun byBook(bookId: String): ProgressEntity? = stored[bookId]
+
+        /**
+         * 也进 [log]：本文件的用例断言的是**事件序列**，而删除若将来进了导航路径
+         * （"读着这本、从侧栏删了它"），它相对于 flush 的位置就是要看的东西。
+         * 本轮没有用例走这一支。
+         */
+        override suspend fun deleteByBook(bookId: String): Int {
+            val had = stored.remove(bookId) != null
+            log += "deleted:$bookId"
+            return if (had) 1 else 0
+        }
     }
 
     private fun navigator(

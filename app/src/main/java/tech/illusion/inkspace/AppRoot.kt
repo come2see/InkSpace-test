@@ -30,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tech.illusion.inkspace.book.layout.Typography
 import tech.illusion.inkspace.data.BookRepository
+import tech.illusion.inkspace.ui.library.DeleteTarget
 import tech.illusion.inkspace.ui.library.LibraryScreen
 import tech.illusion.inkspace.ui.library.displayTitle
 import tech.illusion.inkspace.ui.picker.BookPickerSheet
@@ -179,6 +180,11 @@ fun AppRoot(
     val flushScope = rememberCoroutineScope()
     val navScope = rememberCoroutineScope()
 
+    // 删除跑在这里，而**不是**书库页分支内部的作用域上：删除的第一件事就是让那张卡从
+    // `Flow` 里消失，卡消失会让书库页重组。作用域取在 AppRoot 本身，重组不会取消它。
+    // （与 `AppRoot(modifier)` 里 `importScope` 同一个理由：那里是"关掉 sheet 就取消导入"。）
+    val deleteScope = rememberCoroutineScope()
+
     // 选择器的可见性。**唯一**一份，见 picker 参数的 KDoc。
     var pickerOpen by remember { mutableStateOf(false) }
 
@@ -208,6 +214,17 @@ fun AppRoot(
                 }
             },
             onImport = { pickerOpen = true },
+            // 二次确认已经在书库页里做完了（见 LibraryScreen 的 onDelete 参数 KDoc）——
+            // 这里**不要**再问一次。两支各自的删除语义见 DeleteTarget 的表：
+            // 书籍删副本 + 进度 + 行，失败卡只删那一行记录（它的 sourcePath 指向用户自己的书）。
+            onDelete = { target ->
+                deleteScope.launch {
+                    when (target) {
+                        is DeleteTarget.Book -> library.delete(setOf(target.bookId))
+                        is DeleteTarget.Failure -> library.clearFailure(target.sourcePath)
+                    }
+                }
+            },
             opening = state.opening,
             error = state.error,
             modifier = modifier,

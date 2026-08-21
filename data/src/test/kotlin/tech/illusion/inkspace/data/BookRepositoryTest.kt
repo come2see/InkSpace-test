@@ -22,7 +22,14 @@ class BookRepositoryTest {
     private val failures = FakeImportFailureDao()
 
     /** 书名比较器**倒序**，刻意与任何 SQL 顺序都不一样，这样"用了注入的比较器"才可证。 */
-    private val repo = BookRepository(books, failures, Comparator { a, b -> b.compareTo(a) })
+    private val repo = BookRepository(
+        bookDao = books,
+        failureDao = failures,
+        titleOrder = Comparator { a, b -> b.compareTo(a) },
+        // 本文件一条用例都不删书 —— 删除的判定在 [BookDeletionTest] 里。这里给一个真的
+        // ProgressRepository（不是假的），因为 `forget` 的原子性正是它自己的性质。
+        progress = ProgressRepository(FakeProgressDao()),
+    )
 
     @Test
     fun theDefaultSortIsRecentlyReadWithNeverReadBooksLast() = runTest {

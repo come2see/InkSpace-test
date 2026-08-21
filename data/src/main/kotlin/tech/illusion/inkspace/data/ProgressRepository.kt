@@ -100,6 +100,69 @@ class ProgressRepository(private val dao: ProgressDao) {
     suspend fun load(bookId: String): Anchor? =
         dao.byBook(bookId)?.let { Anchor(it.blockIndex, it.charOffset) }
 
+    /**
+     * ★ 忘掉这些书的进度：**先丢那一格待写值，再删进度行，两件事在同一把锁内。**
+     *
+     * ## 它防的具体 bug：把进度写回一本已经不存在的书
+     *
+     * 契约第 3 条说待写值"只有一格、不按 bookId 分桶"。删除路径因此有一个别处没有的问题：
+     * 若那一格里装的正是**正被删除的那本书**，删完之后下一次 [flush] 会把它 upsert 回去 ——
+     * `progress` 表里于是留下一行 `bookId` 在 `books` 里已经没有对应行的孤儿。
+     * 没有外键（[ProgressDao.deleteByBook] 的 KDoc 记了实测），所以数据库不会拒绝它。
+     * 症状：删掉一本书、重新导入同一个文件（`bookId` 是内容哈希 ⇒ **同一个 id**），
+     * 进度"复活"到删除之前读到的位置。
+     *
+     * ### 前提核实：当前 UI 下这一格**通常**是空的，但"通常"不够
+     *
+     * 派发让我验证"删除只发生在书库页、此时没有书被打开"。**前半句成立，后半句不足以推出
+     * 待写值为空**，逐条读代码：
+     *
+     * 1. `AppRoot` 只在 `state.reader == null` 的分支里组合 `LibraryScreen`，删除入口在书库页
+     *    的卡片上 ⇒ 删除时确实没有书被打开。**这一条核实通过。**
+     * 2. 离开阅读器走 `AppNavigator.back()`，它在 `gate` 内 `flush` 一次；`flush` 成功时
+     *    `compareAndSet` 会把那一格清空 ⇒ 走到书库页时待写值是 `null`。
+     * 3. **但 `back()` 用的是 `flushBestEffort`，它把数据库异常吞掉了**，而 [flush] 按契约
+     *    第 4 条**在失败时保留待写值**。所以"一次瞬时数据库故障 + 紧接着删掉刚读的那本书"
+     *    这条路上，待写值里装的就是那本书。此后 `AppRoot` 的定时 flush 已随阅读器分支退出
+     *    被取消，下一次 flush 发生在**下一本书**打开之后 —— 那时它写下的是**上一本（已删）**
+     *    的位置。
+     * 4. 而 `AppNavigator.open` 的第 ① 步 `_state.value.reader?.let { flushBestEffort }` 在
+     *    这条路上是**空转**（`reader` 已经是 null），挡不住它。
+     *
+     * ⇒ 这不是"理论可达"，是一条有明确触发序列的路径。所以**处理它，不记成已知限制**。
+     *
+     * ## 为什么进度删除归本类，而不是让调用方自己调 [ProgressDao.deleteByBook]
+     *
+     * 因为"删行"和"丢待写值"必须**原子**地一起发生。若拆成两步（调用方先删行、再叫本类丢
+     * 待写值），中间那个挂起窗口里一次并发 [flush] 就能把行写回来 —— 那一格随后被丢弃，
+     * 于是**孤儿行留下、而且没人再会去清它**。本方法整个跑在 [flush] 用的同一把 [mutex] 里，
+     * 而 [flush] 的"读快照 → upsert → CAS 清空"全程持锁，所以两者严格互斥：
+     * 本方法要么在那次 flush 完全结束之后跑（它已经清了那一格），要么在它之前跑
+     * （那次 flush 拿到的快照 `bookId` 已被丢掉 ⇒ `pending.get()` 返回 null ⇒ 直接 return）。
+     *
+     * 哨兵：`aFlushRacingADeleteNeverResurrectsTheDeletedBooksProgress`（并发）与
+     * `deletingABookDropsItsPendingProgressSoTheNextFlushWritesNothing`（顺序）。
+     *
+     * ## ⚠️ 只丢**属于这些 id** 的待写值
+     *
+     * 无条件 `pending.set(null)` 会在"用户正在读 A、后台删了 B"时丢掉 A 的位置。
+     * 当前 UI 走不到（前提 1），但那是接线的性质，不是本类的；本类拿到的是一个 id 集合，
+     * 判据就该是集合成员关系。由 `deletingOneBookDoesNotDropAnotherBooksPendingProgress` 钉住。
+     *
+     * @return 每个 id 删掉的进度行数之和（0 = 这些书都没记录过进度）。
+     */
+    suspend fun forget(bookIds: Set<String>): Int = mutex.withLock {
+        // 顺序是承重的：先丢待写值，再删行。反过来（先删行、后丢待写值）在**本方法内部**
+        // 是安全的（整段持锁，没有别人能插进来），但它会让下面这行 `deleteByBook` 的挂起点
+        // 变成一个语义上的空窗 —— 谁将来把 `withLock` 拆掉，先删行那一版会静默地留下孤儿行，
+        // 而先丢待写值那一版最坏只是多丢一次 `updatedAt`。取更保守的那一版。
+        val snapshot = pending.get()
+        if (snapshot != null && snapshot.bookId in bookIds) {
+            pending.compareAndSet(snapshot, null)
+        }
+        bookIds.sumOf { dao.deleteByBook(it) }
+    }
+
     fun record(bookId: String, anchor: Anchor, percent: Float) {
         pending.set(Pending(bookId, anchor, percent))
     }

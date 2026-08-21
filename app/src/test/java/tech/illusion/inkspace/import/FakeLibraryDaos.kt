@@ -40,6 +40,9 @@ class FakeBookDao : BookDao {
 
     override suspend fun totalSizeOnDisk(): Long = rows.values.sumOf { it.sizeBytes }
 
+    /** 本文件的用例一条都不删书（删除的判定在 `:data` 的 `BookDeletionTest` 里）。 */
+    override suspend fun deleteById(id: String): Int = if (rows.remove(id) != null) 1 else 0
+
     // 本文件的用例一条都不读书库列表（那是 :data 的事），所以这里给一个常量空流而不是
     // 模仿 JOIN —— 模仿它就等于在 :app 里写第二份 SQL 语义，而那份仿品没有任何断言看管。
     private fun library(): Flow<List<LibraryRow>> =

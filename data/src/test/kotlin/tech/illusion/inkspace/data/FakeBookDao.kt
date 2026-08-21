@@ -68,6 +68,12 @@ class FakeBookDao : BookDao {
 
     override suspend fun totalSizeOnDisk(): Long = books.value.sumOf { it.sizeBytes }
 
+    override suspend fun deleteById(id: String): Int {
+        val before = books.value.size
+        books.value = books.value.filterNot { it.id == id }
+        return before - books.value.size
+    }
+
     private fun rows(shape: (List<BookEntity>) -> List<BookEntity>): Flow<List<LibraryRow>> =
         books.map { shape(it) }.combineWithPercents()
 
