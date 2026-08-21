@@ -13,6 +13,7 @@ import tech.illusion.inkspace.book.BookParser
 import tech.illusion.inkspace.book.ParsedBook
 import tech.illusion.inkspace.book.UnsupportedBookFormatException
 import tech.illusion.inkspace.data.ProgressRepository
+import tech.illusion.inkspace.import.BookRejection
 import tech.illusion.inkspace.ui.reader.ReaderViewModel
 import java.io.File
 import java.io.IOException
@@ -109,7 +110,11 @@ data class AppState(
  * `Boolean` 分不出它们。所以拒收之后还要过一次 [whyItCannotBeOpened]，分出
  * [BookFileMissingException] / [EmptyBookFileException] / [UnsupportedBookFormatException]
  * 三类——否则"这本书刚被删掉"会被报成"它看起来不是纯文本文件"，那正是 spec 第 5 章要禁止的。
- * 完整论证（含"为什么分类在 `sniff` 之后"）见 [open] 与 [whyItCannotBeOpened]。
+ * ⚠️ 那次分类的**判据本体已不在本文件**：它是 [tech.illusion.inkspace.import.BookRejection] 的
+ * `of`，因为 M2 的导入通道要在导入侧做同样的分类，两边各写一份就会各自漂移。
+ * [whyItCannotBeOpened] 只是转发。完整论证（含"为什么分类在 `sniff` 之后"、残余耦合、
+ * spec 第 5 章那五类与本组异常类的对应关系）见 [open] 与
+ * [tech.illusion.inkspace.import.BookRejection]。
  *
  * 还有**第四类**在 `sniff` 放行之后才判得出来：`parse` 解完一个块都没有（只含空白字符的文件），
  * 报 [BlankBookFileException]。见 [open] 的 KDoc"第三个问题：解得开 ≠ 读得到字"。
@@ -272,25 +277,26 @@ class AppNavigator(
      *
      * ### 每个分支都是关于这个文件的**独立为真**的事实，不是对 `sniff` 判据的镜像
      *
-     * 这是本函数与"前置闸"写法的关键差别。`!file.isFile` 与 `length() == 0L` 在这里被**重新求值**，
-     * 成立才用；所以即使 `sniff` 的判据将来改了，本函数也**说不出假话**——最坏的退化是某个新的
-     * "非内容"拒收原因落到 `else` 分支上，被说成"内容不像文字"，也就是**不够具体**，而不是**说错**。
+     * 这是本条路径与"前置闸"写法的关键差别。`!file.isFile` 与 `length() == 0L` 在
+     * [BookRejection.of] 里被**重新求值**，成立才用；所以即使 `sniff` 的判据将来改了，
+     * 那两个正分支也**说不出假话**——最坏的退化是某个新的"非内容"拒收原因落到 `else` 分支上，
+     * 被说成"内容不像文字"，也就是**不够具体**，而不是**说错**。
      *
-     * ### 残余耦合（明知，本轮不修）
+     * ### ⚠️ 判定本身已经搬走了：本函数只是转发
      *
-     * `else` 分支等价于断言"`sniff` 剩下的那个 `false` 只可能是内容不像文本"。这**建立在约定上，
-     * 编译期或构造上排除不了**：要排除只能把 `sniff` 改成三态返回，那要动 `book-core` 的公开契约，
-     * 收益不抵成本。退而由哨兵
-     * `the sniff gate cannot tell these three apart - hence open classifies first` 把这个重复钉成
-     * 可执行文档——它断言这三种输入 `sniff` 全都返回 `false`，也就是"它自己分不出来，所以这里必须分"。
-     * **谁将来给 `sniff` 加第四个"非内容"的拒收原因（不可读、权限不足……），请同时在那条用例里补
-     * 一行、在本函数里补一个分支。**
+     * 判据的**单一来源**是 [BookRejection.of]，因为 M2 的导入通道要在导入侧做**同样的**分类，
+     * 两边各写一份就是 `de389cd` 那个 bug 的第二次发生（`book-core-contracts.md` §5.1：
+     * 「两处判据会各自漂移」）。本函数保留成 `private` 转发，是为了不扩大 [AppNavigator] 的
+     * 表面积——把它提成 `internal` 只为了可测会多暴露一个成员，而 [BookRejection.of] 本身
+     * 就是公开可测的。
+     *
+     * 残余耦合（`else` 分支等价于断言"`sniff` 剩下的那个 `false` 只可能是内容不像文本"）、
+     * 它为什么排除不了、以及"谁给 `sniff` 加第四个拒收原因该改哪几处"——全部跟着判定搬到了
+     * [BookRejection] 的 KDoc。**别在这里重写一份**，那正是 §4「改了 A，B 里的论证静默过期」
+     * 的形状。钉住那条耦合的哨兵仍在本文件的测试里：
+     * `the sniff gate cannot tell these three apart - hence open classifies first`。
      */
-    private fun whyItCannotBeOpened(file: File): IOException = when {
-        !file.isFile -> BookFileMissingException(file.name)
-        file.length() == 0L -> EmptyBookFileException(file.name)
-        else -> UnsupportedBookFormatException(file.name)
-    }
+    private fun whyItCannotBeOpened(file: File): IOException = BookRejection.of(file)
 
     /**
      * flush 一次，吞掉数据库故障。
