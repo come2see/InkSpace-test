@@ -726,10 +726,31 @@ class AppNavigatorTest {
                     "它看起来不是纯文本文件（内容不像文字）。InkSpace 现在只能打开 TXT，" +
                     "请确认这个文件没有被改成 .txt，或先转换成纯文本再试。",
             ),
+            // ★ M2 Task 11 补的第四行。它是审查项：未授权时 `isFile`/`length()` 说真话
+            // （文件在、长度对），只有真实读取会抛 EACCES ⇒ 这样的文件原先落到 `else`、
+            // 被说成"内容不像文字"，那是**说错**。
+            //
+            // ⚠️ 这一行同时暴露了**打开路径原先的一个缺口**：`TxtParser.sniff` 对读不动的
+            // 文件**抛**而不是返回 false，于是 `AppNavigator.open` 的 runCatching 会把一条裸的
+            // `FileNotFoundException` 上屏（"无法打开《…》：/path (Permission denied)"，
+            // 一句英文路径）。修法是 `AppNavigator.sniffOrClassify`。**本行是它唯一的哨兵。**
+            RejectionExpectation(
+                fixture = Fixture.UNREADABLE,
+                fileName = "没有权限读的书.txt",
+                exceptionClass = BookFileUnreadableException::class.java,
+                // 打开路径读的是应用自己目录下的书，那里从不需要 MANAGE_EXTERNAL_STORAGE
+                // ⇒ `BookRejection.of` 的 storageGranted 默认 `{ true }` ⇒ 已授权那一支。
+                message = "读不到这个文件，它可能已被移走或删除，也可能在一个 InkSpace 打不开的目录里。",
+                shownByOpenPath = "无法打开《没有权限读的书》：" +
+                    "读不到这个文件，它可能已被移走或删除，也可能在一个 InkSpace 打不开的目录里。",
+            ),
         )
 
         val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
 
+        // Fixture.UNREADABLE 会把一个文件 chmod 掉；跑完必须还原，否则 TemporaryFolder 的
+        // 递归删除在某些平台上会留垃圾，而"上一条用例留下的脏状态"是最难查的一类失败。
+        try {
         for (expected in expectations) {
             val file = materialize(expected)
 
@@ -763,9 +784,12 @@ class AppNavigatorTest {
                 shown!!.endsWith(fromImport.message!!),
             )
         }
+        } finally {
+            tmp.root.listFiles()?.forEach { it.setReadable(true, true) }
+        }
     }
 
-    private enum class Fixture { MISSING, ZERO_BYTE, NUL_DENSE }
+    private enum class Fixture { MISSING, ZERO_BYTE, NUL_DENSE, UNREADABLE }
 
     /**
      * R5 的绝对期望值三元组（外加"造哪种夹具"与文件名两个字段）。
@@ -793,6 +817,23 @@ class AppNavigatorTest {
             // 4096 字节里 5/8 是 NUL；开头两字节不是 UTF-16 BOM，所以走字节口径。
             it.writeBytes(ByteArray(4096) { i -> if (i % 8 < 5) 0 else (i % 250 + 1).toByte() })
             assertFalse("夹具前提：${expected.fileName} 必须被 sniff 拒收", TxtParser().sniff(it))
+        }
+        // ★ 纯 JVM 造不出 PICO OS 6 那个"未授权"的系统状态，但 `setReadable(false)` 造得出
+        // **同一个可观测形状**：文件在、长度对、真实读取抛。两者机制不同（POSIX 权限 vs
+        // Scoped Storage），而本用例断言的性质只依赖那个形状，不依赖机制。
+        Fixture.UNREADABLE -> tmp.newFile(expected.fileName).also {
+            it.writeBytes("内容其实是好的，只是读不到。\n".toByteArray())
+            assertTrue(
+                "夹具前提：这个平台必须真的支持撤销读权限，否则这一行零鉴别力",
+                it.setReadable(false, false),
+            )
+            assertTrue("夹具前提：isFile 仍为 true —— 第一支闸因此过不去", it.isFile)
+            assertTrue("夹具前提：length() 仍是真实字节数 —— 第二支闸因此过不去", it.length() > 0L)
+            assertTrue(
+                "夹具前提：sniff 在这个文件上**抛**而不是返回 false。" +
+                    "这正是 AppNavigator.sniffOrClassify 存在的理由",
+                runCatching { TxtParser().sniff(it) }.isFailure,
+            )
         }
     }
 

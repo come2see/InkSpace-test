@@ -78,13 +78,18 @@ import java.util.UUID
  * 本类因此把**两个**"不收"的入口（② 说读不动、③ 说没有解析器认它）汇到**同一次**
  * `BookRejection.of(sourceFile)` 调用上，且**不对返回的类做任何判断**。
  *
- * ⚠️ 这里有一条**正在审查中的判据洞**，如实记下来：`BookRejection.of` 的 `!isFile` 与
- * `length() == 0L` 都是 stat 系 API，而上面那张表已经证明 stat 系的 `exists()` / `canRead()`
- * 在未授权时会**说谎**。若 `isFile` 同样说谎，一个"没权限"的文件会被分类成"格式不支持"
- * （或"0 字节"）——**原因是错的，不只是不够具体**。本类的应对不是自己再造一套判据
- * （那正是 `BookRejection` 存在要消除的形状），而是**对分支数量不敏感**：
- * 审查结论若要求给 `BookRejection.of` 补一个"不可读"分支，本类的**生产代码一行都不用改**,
- * 改的只是那条哨兵里的绝对期望值。
+ * ⚠️ 那条**曾经"正在审查中"的判据洞已经结案**（M2 Task 11），结论与预估**有一处不同**，
+ * 如实记下来：
+ *
+ * - **审查确认**（设备实测）：未授权时 `isFile` 返回 `true`、`length()` 返回**真实长度**，
+ *   而 `open` 抛 `EACCES`。于是这样的文件确实会穿过 `BookRejection.of` 的前两支、落到 `else`，
+ *   被说成"格式不支持（内容不像文字）"——**原因是错的，不只是不够具体**。
+ * - **修法**：`BookRejection.of` 补了第三支（一次**真实读取**），新类
+ *   `BookFileUnreadableException`。判据仍然长在 `BookRejection` 里，本类没有自己再造一套。
+ * - **⚠️ 与预估不同的地方**：本类的生产代码**并非"一行都不用改"**。分支数量确实不敏感
+ *   （② 与 ③ 仍然汇到同一次 `BookRejection.of`，本类仍不对返回的类做判断），但新异常的
+ *   **文案分两支**（未授权 / 已授权但读不动），而"授权了没有"这个事实本类原先拿不到。
+ *   所以多了一个构造参数 [storageGranted]。它**不参与判定**，只决定跟用户说哪句话。
  *
  * ### ⚠️ KNOWN LIMITATION：`BlankBookFileException` 在导入期检测不到
  *
@@ -127,12 +132,21 @@ import java.util.UUID
  * @param hashOf 算 bookId 的 seam。默认是真实的 `File.contentHash()`（流式 SHA-256）。
  *   测试注入一个**记录被哈希文件名**的探针，那是 H-4 顺序断言唯一的可观测量。
  * @param clock 取时间。`importedAt` / `failedAt` 都从这里来，注入才能断绝对值。
+ * @param storageGranted `MANAGE_EXTERNAL_STORAGE` 给了吗。**只往下传给 `BookRejection.of`，
+ *   本类自己一次都不读它**——它挑的是 `BookFileUnreadableException` 两支文案里的哪一支，
+ *   与"收不收"无关。生产接线传 `StorageAccess.real()::granted`（`:source`）。
+ *
+ *   ⚠️ 默认 `{ true }` 会让"未授权"的文件拿到"已授权但读不动"那句话，也就是**说错**。
+ *   默认值只是为了不迫使每个既有测试都改一行；**生产接线必须显式传**。
+ *   ⚠️ 本类**不许**因为它是 `false` 就弹 UI 或起 Intent：那是权限门
+ *   （`ui/picker/PermissionGate`）的事，本类只返回一个可分辨的 [ImportOutcome.Failed]。
  */
 class BookImporter(
     private val fileSource: FileSource,
     private val parsers: List<BookParser>,
     private val destDirOf: () -> File,
     private val localFileOf: (SourcePath) -> File,
+    private val storageGranted: () -> Boolean = { true },
     private val isAlreadyImported: suspend (bookId: String) -> Boolean = { false },
     private val wasAlreadySeen: suspend (entry: SourceEntry) -> Boolean = { false },
     private val hashOf: (File) -> String = { it.contentHash() },
@@ -176,8 +190,9 @@ class BookImporter(
         // ② 可读性：一次真实读取尝试。不得换成 exists() / canRead()，见类 KDoc 的 P3 段。
         // ③ sniff：遍历候选解析器，全说不是才拒。
         // 两个入口汇到同一次 BookRejection.of，且不对返回的类做判断——分支数量敏感性为零。
-        if (!fileSource.probeReadable(entry.path)) throw BookRejection.of(sourceFile)
-        val parser = parsers.firstOrNull { it.sniff(sourceFile) } ?: throw BookRejection.of(sourceFile)
+        if (!fileSource.probeReadable(entry.path)) throw BookRejection.of(sourceFile, storageGranted)
+        val parser = parsers.firstOrNull { it.sniff(sourceFile) }
+            ?: throw BookRejection.of(sourceFile, storageGranted)
 
         // ④ parseMeta 在**源文件**上跑，两件事都指着它：32MiB 守卫要在复制之前生效，
         //    而 title 是源文件的 nameWithoutExtension（跑在副本上会得到一串哈希）。

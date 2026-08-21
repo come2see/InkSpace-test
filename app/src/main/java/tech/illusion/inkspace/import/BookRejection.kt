@@ -2,6 +2,7 @@ package tech.illusion.inkspace.import
 
 import tech.illusion.inkspace.BlankBookFileException
 import tech.illusion.inkspace.BookFileMissingException
+import tech.illusion.inkspace.BookFileUnreadableException
 import tech.illusion.inkspace.EmptyBookFileException
 import tech.illusion.inkspace.book.BookParser
 import tech.illusion.inkspace.book.BookTooLargeException
@@ -61,11 +62,20 @@ import java.io.IOException
  * 用例里补一行、在 [of] 里补一个分支。**（这句原先挂在 `AppNavigator.whyItCannotBeOpened`
  * 上。判定搬到这里之后它必须跟着搬，否则它会指向一个已经不做判定的函数。）
  *
+ * **这句话已经被兑现过一次**（M2 Task 11，审查项）：那第四个原因是「**不可读**」，
+ * 分支是 [of] 里的 `!readsAtLeastOneByte`，类是 [BookFileUnreadableException]，
+ * 补的那两条用例是 `BookRejectionTest.theSniffGateCannotTellTheseThreeApartButTheClassifierCan`
+ * （`distinct().size` 由 3 改成 4）与 `AppNavigatorTest` 的 R5 期望表（多一行）。
+ * ⚠️ 但注意那条用例里**只有三格能问 `sniff`**：第四格的 `sniff` **抛异常而不是返回 `false`**
+ * （`TxtParser.sniff` 内部 `readBytesUpTo` 直通 `EACCES`）。这不是笔误，正是
+ * `BookImporter` 第 ② 步（`probeReadable` 前置）与 `AppNavigator.open` 里那个
+ * `catch (io: IOException)` 存在的**全部理由**。
+ *
  * ### 分类是可扩展的，不要记成"恰好三类"；而且**三个投放点，别混成一处**
  *
  * | 投放点 | 判据在哪 | 类 |
  * | --- | --- | --- |
- * | `sniff` **之后** | [of]（重新求值文件事实） | [BookFileMissingException] / [EmptyBookFileException] / [UnsupportedBookFormatException] |
+ * | `sniff` **之后**（或 `sniff` **抛 IO 异常**时） | [of]（重新求值文件事实） | [BookFileMissingException] / [EmptyBookFileException] / [BookFileUnreadableException] / [UnsupportedBookFormatException] |
  * | `parseMeta` / `parse` **之内** | `TxtParser.requireWithinSizeLimit` | [BookTooLargeException] |
  * | `parse` **之后** | `AppNavigator.open` 里 `if (book.blocks.isEmpty()) throw …` | [BlankBookFileException] |
  *
@@ -75,7 +85,11 @@ import java.io.IOException
  *
  * ---
  *
- * ## 导入期**可达**的拒收类是四类；`spec §5` 那五类里只有一类已实现
+ * ## 导入期**可达**的拒收类是五类；`spec §5` 那五类里只有一类已实现
+ *
+ * ⚠️ **"五类"里那第五类是 M2 Task 11 加的 [BookFileUnreadableException]。**
+ * 下面若有段落仍写"四类"，指的是 Task 4 那一刻的状态，已由本段更正——
+ * 完整清单见 [Failed.reasonClass][tech.illusion.inkspace.import.ImportOutcome.Failed.reasonClass]。
  *
  * 这份对照表存在的理由：`spec §5「解析失败分类」`列的五类与 M1 实现的那组异常类**不是同一组**，
  * 而且两组**只在一个成员上重合**。把它们记成一组会导致两种错误——以为 spec 的五类已经实现了，
@@ -98,6 +112,7 @@ import java.io.IOException
  * | [UnsupportedBookFormatException] | 「格式不支持」 |
  * | [BookTooLargeException] | **无对应**。它不是"解析失败"而是**收编策略**（"是文本、但这一版读不下"），见 `book-core-contracts.md` §5.2 |
  * | [BookFileMissingException] | **无对应**。spec §5 讲的是"解析失败"；文件还在不在是调用方层的事 |
+ * | [BookFileUnreadableException] | **无对应**，同上——"读不动"是权限/环境的事，不是格式的事 |
  * | [EmptyBookFileException] | **无对应**，同上 |
  * | [BlankBookFileException] | **无对应**，同上 |
  *
@@ -107,9 +122,9 @@ import java.io.IOException
  *
  * **这是本轮明知接受的一条边界，不是待修的 bug，也不要顺手把它修掉。**
  *
- * 导入期可达的恰是四类：[BookFileMissingException] / [EmptyBookFileException] /
- * [UnsupportedBookFormatException]（三者经 [of]）+ [BookTooLargeException]（由 `parseMeta`
- * 的大小守卫抛）。**第五类抓不到**：
+ * 导入期可达的恰是五类：[BookFileMissingException] / [EmptyBookFileException] /
+ * [BookFileUnreadableException] / [UnsupportedBookFormatException]（四者经 [of]）+
+ * [BookTooLargeException]（由 `parseMeta` 的大小守卫抛）。**[BlankBookFileException] 抓不到**：
  *
  * - [BlankBookFileException] 的判据是 `parse().blocks.isEmpty()`；
  * - 而**导入只跑 `parseMeta`**（块流落盘缓存排期 M5，M2 的导入不跑 `parse`——见本计划
@@ -161,10 +176,52 @@ object BookRejection {
      *
      * 判据顺序承重：`!isFile` 必须排在 `length() == 0L` 之前——一个不存在的文件
      * `length()` 也返回 `0`，反过来排会把"文件不在了"说成"这个文件是空的（0 字节）"。
+     *
+     * ### 第三分支（不可读）为什么排在这个位置、判据为什么必须是真实读取
+     *
+     * 它必须排在前两条**之后**：前两条问的是"这个文件在不在 / 有没有字节"，那是比"读得动吗"
+     * 更基本的事实；一个真的 0 字节文件说"这个文件是空的"是**真话**，没必要升级成"读不到"。
+     * 它必须排在 `else` **之前**：`else` 那句"内容不像文字"对一个只是没权限的文件是**假话**。
+     *
+     * 判据只能是 [readsAtLeastOneByte] 那次**真实读取**。不许用 `canRead()` / `exists()`
+     * ——`m2-preflight.md` §4 的设备实测：未授权时它们**都返回 `true`**。
+     * 这也是为什么本对象自己再读一次，而不是接受调用方传进来的"我刚探过它读不动"：
+     * 那会让本对象退化成"复制调用方前置条件"的形状，正是类 KDoc 里
+     * 「每个分支都是关于这个文件**独立为真**的事实」那条性质要排除的东西。
+     * 代价是 `BookImporter` 的 ② 与本分支各读一个字节（两次 `open`），那是一次 `open` 的成本。
+     *
+     * @param storageGranted `MANAGE_EXTERNAL_STORAGE` 给了吗。**只用于挑文案的哪一支**
+     *   （见 [BookFileUnreadableException] 的表），不参与"收不收"的判定。
+     *
+     *   默认 `{ true }` 的理由是**打开路径**：`AppNavigator.open` 读的是应用自己目录下的书
+     *   （M1 的 `getExternalFilesDir`、M2 之后的 `filesDir`），那些路径**从不需要**
+     *   `MANAGE_EXTERNAL_STORAGE`，所以"已授权"在那一侧字面为真。
+     *   ⚠️ **导入路径必须显式传**（`BookImporter` 的同名构造参数）——它读的是用户挑的任意路径，
+     *   默认值在那里会挑错文案。
      */
-    fun of(file: File): IOException = when {
+    fun of(file: File, storageGranted: () -> Boolean = { true }): IOException = when {
         !file.isFile -> BookFileMissingException(file.name)
         file.length() == 0L -> EmptyBookFileException(file.name)
+        !readsAtLeastOneByte(file) ->
+            BookFileUnreadableException(file.name, storagePermissionMissing = !storageGranted())
         else -> UnsupportedBookFormatException(file.name)
     }
+
+    /**
+     * 一次真实读取尝试：读**一个字节**就够。
+     *
+     * `EACCES` 在 `FileInputStream` 的构造期就抛，权限问题不需要读完整个文件
+     * （与 `LocalFileSource.probeReadable` 同一口径、同一理由）。
+     *
+     * 读回 `-1`（空文件）**算可读**——但这条分支实际到不了那里，因为
+     * `length() == 0L` 已经在上一格把 0 字节文件领走了。留着这个语义是为了让本函数
+     * 单独看也说得通。
+     */
+    private fun readsAtLeastOneByte(file: File): Boolean =
+        try {
+            file.inputStream().use { it.read() }
+            true
+        } catch (unreadable: IOException) {
+            false
+        }
 }

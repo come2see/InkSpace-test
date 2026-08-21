@@ -109,14 +109,17 @@ sealed interface ImportOutcome {
          * 夹具只是"某个字符串"，本身没错；但入库那一步一旦按夹具去拼，重试策略就会去比一个
          * 永远匹配不上的值，而且**没有任何东西会让它变红**。所以口径由产出方定，取值只有一处。
          *
-         * 导入期**可达**的取值恰是这四个（完整论证见 [BookRejection] 的 KDoc）：
+         * 导入期**可达**的取值恰是这五个（完整论证见 [BookRejection] 的 KDoc）：
          *
          * - `BookFileMissingException`
          * - `EmptyBookFileException`
+         * - `BookFileUnreadableException` ← M2 Task 11 加的第五个。它是"没权限 / 读不动"，
+         *   在此之前这类文件会被说成 `UnsupportedBookFormatException`（"内容不像文字"），
+         *   而那是**假话**：`isFile` / `length()` 在未授权时会说谎（`m2-preflight.md` §4）。
          * - `UnsupportedBookFormatException`
          * - `BookTooLargeException`
          *
-         * ⚠️ **不要把这四个记成"恰好四类"。** `reason` 的类型是 `Throwable`，所以意外
+         * ⚠️ **不要把这五个记成"恰好五类"。** `reason` 的类型是 `Throwable`，所以意外
          * （例如 `LocalFileSource` 对未注册 `rootId` 抛的 `IllegalArgumentException`）也会
          * 落到这里，得到 `"IllegalArgumentException"`。那是**期望行为**：统计里出现一个不认识
          * 的类名，比把它塞进某个认识的类名里更有信息。

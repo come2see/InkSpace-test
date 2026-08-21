@@ -238,7 +238,7 @@ class AppNavigator(
         //    parse（含 32MiB 守卫）→ 空内容判据 → bookIdOf（全量 SHA-256）。
         val loaded = withContext(parseDispatcher) {
             runCatching {
-                if (!parser.sniff(file)) throw whyItCannotBeOpened(file)
+                if (!sniffOrClassify(file)) throw whyItCannotBeOpened(file)
                 val book = parser.parse(file)
                 // 判据在 bookIdOf 之前：拒收的文件不该白算一次全量 SHA-256（同 32MiB 守卫的理由）。
                 if (book.blocks.isEmpty()) throw BlankBookFileException(file.name)
@@ -297,6 +297,37 @@ class AppNavigator(
      * `the sniff gate cannot tell these three apart - hence open classifies first`。
      */
     private fun whyItCannotBeOpened(file: File): IOException = BookRejection.of(file)
+
+    /**
+     * `sniff`，但**它抛 IO 异常时也当成"不收"**——因为对读不动的文件 `sniff` 抛而不是返回 `false`。
+     *
+     * ### 为什么这一层是必要的（M2 Task 11 发现，之前是一条静默的缺口）
+     *
+     * `TxtParser.sniff` 的第二行是 `file.readBytesUpTo(4096)`，它直通 `inputStream()`。
+     * 所以一个"在盘上、但读不动"的文件（未授予 `MANAGE_EXTERNAL_STORAGE` 的
+     * `/sdcard` 路径、被 `chmod 000` 的文件）会让 `sniff` **抛 `FileNotFoundException`**，
+     * 而不是返回 `false`。那个异常被 [open] 的 `runCatching` 接住、经
+     * [openFailureMessage] 上屏，用户看到的是「无法打开《书名》：/storage/emulated/0/…
+     * (Permission denied)」——**一句英文路径**，正是 spec 第 5 章那条"解析失败必须分类"要禁止的。
+     *
+     * `BookImporter` 的第 ② 步（`probeReadable` 前置）在导入侧堵的是**同一个洞**；
+     * 打开侧原先没有对应物。两侧现在都走 [BookRejection]，
+     * 由 `AppNavigatorTest.theImportPathAndTheOpenPathClassifyTheSameFileIdentically`
+     * 的第四行（`Fixture.UNREADABLE`）钉住。
+     *
+     * ⚠️ **已知代价**：一次**瞬时**的 IO 故障（读到一半磁盘掉了，重试就好了）也会被送进
+     * [BookRejection.of]；那里的第三支会再读一次，若这次读成功就落到 `else`、
+     * 被说成"格式不支持"——**那是假话**。选择接受它，理由是两害相权：
+     * 常态是权限/文件消失（分类正确），瞬时 IO 故障在本地文件源上罕见；
+     * 而把裸的 `FileNotFoundException` 上屏是**每次都错**。
+     * ⚠️ 只 catch `IOException`：`OutOfMemoryError` 之类不该被说成"这本书的格式不支持"。
+     */
+    private fun sniffOrClassify(file: File): Boolean =
+        try {
+            parser.sniff(file)
+        } catch (unreadable: IOException) {
+            false
+        }
 
     /**
      * flush 一次，吞掉数据库故障。
@@ -359,6 +390,58 @@ class EmptyBookFileException(
 ) : IOException("这个文件是空的（0 字节），没有内容可读。")
 
 /**
+ * 文件在盘上（`isFile` 为真、`length()` 非零），但**一次真实读取尝试失败了**。
+ *
+ * 与 [BookFileMissingException]、[EmptyBookFileException]、[BlankBookFileException] 同族
+ * （定义在 `:app` 的理由见前者）。它是 [BookRejection] KDoc 里那句
+ * 「谁将来给 `sniff` 加第四个"非内容"的拒收原因（不可读、权限不足……），请同时在那两条
+ * 用例里补一行、在 `of` 里补一个分支」**兑现的那个分支**。
+ *
+ * ### 为什么必须独立成类而不是复用上面任何一个
+ *
+ * 审查在 PICO OS 6 上实测（`m2-preflight.md` §4 的表，M2 Task 11 复核）：未授予
+ * `MANAGE_EXTERNAL_STORAGE` 时 `/sdcard/Download` 下的文件 **`isFile` 返回 `true`、
+ * `length()` 返回真实长度**，而 `inputStream()` 抛 `FileNotFoundException: EACCES`。
+ * 于是这样的文件会**穿过** [BookFileMissingException] 与 [EmptyBookFileException] 两道闸，
+ * 落到 `else` 上，被说成 [UnsupportedBookFormatException]——「它看起来不是纯文本文件
+ * （内容不像文字）」。那不是"不够具体"，那是**说错**：文件可能是一本完好的书，
+ * 缺的只是权限。这与 `de389cd` 修掉的那个 bug 是**同一形状**，只是成因换了一个。
+ *
+ * ### ⚠️ 两支文案，判据不同、给出的下一步动作也不同
+ *
+ * | [storagePermissionMissing] | 文案 | 下一步 |
+ * | --- | --- | --- |
+ * | `true` | 「…还没有『访问全部文件』的权限…」 | **由权限门跳系统设置**（本类**自己不起 Intent**） |
+ * | `false` | 「读不到这个文件，它可能已被移走或删除…」 | **不引导跳设置** |
+ *
+ * 第二支**刻意不提权限**：权限已经给了，再把用户送去系统设置只会让人困惑
+ * （他到了那儿会看到开关已经是开的）。这条与 [BookFileMissingException] 的文案接近
+ * **是有意的**——用户要做的事确实一样（去看看那个文件还在不在）；两者仍是两个类，
+ * 因为 `ImportFailureEntity.reasonClass` 是**会被代码比较**的值
+ * （见 `ImportOutcome.Failed.reasonClass`），把"读不动"混进"不存在"会让重试策略分不出
+ * "重试可能有用"（权限刚给上）与"重试必然无用"（文件真没了）。
+ *
+ * ### 谁决定这个 `Boolean`
+ *
+ * [BookRejection.of] 的 `storageGranted` 参数，由**接线层**注入
+ * `StorageAccess::granted`。本类不认识 `Environment`、也不起 Intent——
+ * "提示 + 跳转"归权限门（`ui/picker/PermissionGate`），
+ * `BookImporter` 只负责返回一个可分辨的拒收类型。这条分层是 M2 定下的，别打破。
+ */
+class BookFileUnreadableException(
+    /** 出问题的文件名（不含路径）。不进 [message]，理由见 [BookFileMissingException]。 */
+    val fileName: String,
+    /** `true` ⇒ 大概率是 `MANAGE_EXTERNAL_STORAGE` 没给；`false` ⇒ 已授权但就是读不动。 */
+    val storagePermissionMissing: Boolean,
+) : IOException(
+    if (storagePermissionMissing) {
+        "读不到这个文件——InkSpace 还没有「访问全部文件」的权限。请先允许 InkSpace 访问全部文件，再回来重试。"
+    } else {
+        "读不到这个文件，它可能已被移走或删除，也可能在一个 InkSpace 打不开的目录里。"
+    }
+)
+
+/**
  * 文件不空、`sniff` 也认它是文本，但**解出来一个块都没有**（例如整个文件只有空行与空格）。
  *
  * 与 [BookFileMissingException]、[EmptyBookFileException] 同族（定义在 `:app` 的理由见前者）。
@@ -382,8 +465,8 @@ class BlankBookFileException(
  * 统一带上"无法打开《书名》"的前缀，即使 `cause.message` 自己也提到了文件名
  * （`BookTooLargeException` 就是这样，于是书名会出现两次）。宁可重复：换成"有 message 就
  * 原样显示"的话，[UnsupportedBookFormatException]、[BookFileMissingException]、
- * [EmptyBookFileException]、[BlankBookFileException] 这四类**刻意不带文件名**的消息
- * 就完全看不出是哪本书——
+ * [EmptyBookFileException]、[BlankBookFileException]、[BookFileUnreadableException]
+ * 这五类**刻意不带文件名**的消息就完全看不出是哪本书——
  * 而书架上一次能看到好几本，"这个文件是空的"单独一句话没有指向。
  *
  * ⚠️ **早先这里举的例子是 `FileNotFoundException`（"这类只带路径的消息看不出是哪本书"）。
