@@ -279,7 +279,16 @@ class LibraryQueriesRoundTripTest {
         progress.record("solo", Anchor(3, 0), 0.30f)
         progress.flush()
 
-        val repo = BookRepository(db.bookDao(), db.importFailureDao())
+        // titleOrder 没有默认值（Task 12 删掉了：有默认值意味着接线时漏掉它不会编译失败）。
+        // 本用例走 RECENTLY_READ 档，**根本不该**咨询这个比较器 —— 所以给一个会炸的绊线，
+        // 而不是一个 no-op：写成 `Comparator { _, _ -> 0 }` 的话，哪天有人把这条用例改到
+        // TITLE 档、顺序全乱，它照样全绿。生产取值是 :app 的 LibraryTitleOrder
+        // （:data 不认识 :app，所以这里不能直接用它 —— 那正是"应用侧注入"的意思）。
+        val repo = BookRepository(
+            db.bookDao(),
+            db.importFailureDao(),
+            titleOrder = Comparator { _, _ -> error("本用例不走书名排序档") },
+        )
         val seen = mutableListOf<Float?>()
         val job = launch(Dispatchers.IO) {
             repo.library().collect { items ->
