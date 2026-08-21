@@ -26,7 +26,9 @@ import tech.illusion.inkspace.book.ParsedBook
 import tech.illusion.inkspace.book.TxtParser
 import tech.illusion.inkspace.data.ProgressDao
 import tech.illusion.inkspace.data.ProgressEntity
+import tech.illusion.inkspace.book.UnsupportedBookFormatException
 import tech.illusion.inkspace.data.ProgressRepository
+import tech.illusion.inkspace.import.BookRejection
 import tech.illusion.inkspace.ui.reader.ReaderViewModel
 import java.io.File
 import java.io.IOException
@@ -655,6 +657,143 @@ class AppNavigatorTest {
         assertFalse("零字节 ⇒ sniff false（原因②）", parser.sniff(empty))
         assertFalse("内容不像文本 ⇒ sniff false（原因③）", parser.sniff(binary))
         assertTrue("反向对照：正常文本必须 true，否则上面三条零鉴别力", parser.sniff(text))
+    }
+
+    /**
+     * ★ **跨路径一致性：导入路径与打开路径对同一个文件给出同一个分类。**
+     *
+     * 判据的单一来源是 [tech.illusion.inkspace.import.BookRejection]。本条钉住"两条路径确实
+     * 都走它"这件事——`whyItCannotBeOpened` 哪天被人写回一份自己的 `when`，这里会红。
+     *
+     * ### ⚠️ 为什么**不是** `assertEquals(importResult, openResult)`
+     *
+     * 那种写法只钉住两边的**关系**，对"**两边朝同一方向一起错**"零鉴别力：判据只有一份，
+     * 改坏它，两条路径会**一起**给出同一个错答案，而"两者相等"照样成立、照样全绿。
+     * 本项目在 task-11 栽过这个形状的坑。
+     *
+     * 所以本条把两条路径各自的产出**与一份写死的绝对期望值**比。期望值是一张
+     * [RejectionExpectation] 三元组表，每一行三个字段：
+     *
+     * 1. `exceptionClass` —— 导入路径拿到的异常**类**（`BookRejection.of` 的直接返回值）；
+     * 2. `message` —— 那个异常的**完整 message**（面向用户的中文，逐字）；
+     * 3. `shownByOpenPath` —— 打开路径最终写进 `state.error` 的**完整展示文案**
+     *    （`openFailureMessage` 拼的"无法打开《书名》："前缀 + 上面那句）。
+     *
+     * 前两个字段只有导入路径能满足，第三个只有打开路径能满足，而三者写在同一行里。于是：
+     *
+     * - 判据被改坏（例如 `else` 的消息改一个字）⇒ **绝对期望**那几条断言变红，
+     *   即使两条路径仍然彼此相等；
+     * - 两条路径分岔（有人给 `whyItCannotBeOpened` 写回一份独立的 `when`）⇒
+     *   最后那条 `endsWith` 关系断言变红。
+     *
+     * 两半各管一种失败模式，缺一不可。**别把绝对期望改成"从另一条路径的结果推导出来"**，
+     * 那等于把这条用例退回成"两边互比"。
+     *
+     * ### 变异对照（双向，实测记录见 Task 3 报告）
+     *
+     * - 把 `BookRejection.of` 的 `else` 消息改一个字（"内容不像文字" → "内容不像文本"）⇒
+     *   **红在绝对期望那一半**（`message` 与 `shownByOpenPath` 两条），**不是**红在
+     *   `endsWith` 那一半——后者仍然成立，因为两条路径一起变了。这正是这条用例存在的理由。
+     * - 把 `whyItCannotBeOpened` 改回一份内联 `when`、并只在其中一个分支上改类 ⇒
+     *   `endsWith` 与 `shownByOpenPath` 一起红。
+     */
+    @Test
+    fun theImportPathAndTheOpenPathClassifyTheSameFileIdentically() = runTest {
+        // ⚠️ 写死的绝对期望值。不得由任何一条路径的实际产出推导出来。
+        val expectations = listOf(
+            RejectionExpectation(
+                fixture = Fixture.MISSING,
+                fileName = "刚刚被删掉的书.txt",
+                exceptionClass = BookFileMissingException::class.java,
+                message = "打不开这个文件——它可能已被移走或删除，也可能根本不是一个普通文件。请回到书架刷新一次再试。",
+                shownByOpenPath = "无法打开《刚刚被删掉的书》：" +
+                    "打不开这个文件——它可能已被移走或删除，也可能根本不是一个普通文件。请回到书架刷新一次再试。",
+            ),
+            RejectionExpectation(
+                fixture = Fixture.ZERO_BYTE,
+                fileName = "一个字都没有.txt",
+                exceptionClass = EmptyBookFileException::class.java,
+                message = "这个文件是空的（0 字节），没有内容可读。",
+                shownByOpenPath = "无法打开《一个字都没有》：这个文件是空的（0 字节），没有内容可读。",
+            ),
+            RejectionExpectation(
+                fixture = Fixture.NUL_DENSE,
+                fileName = "看起来像书.txt",
+                exceptionClass = UnsupportedBookFormatException::class.java,
+                message = "它看起来不是纯文本文件（内容不像文字）。InkSpace 现在只能打开 TXT，" +
+                    "请确认这个文件没有被改成 .txt，或先转换成纯文本再试。",
+                shownByOpenPath = "无法打开《看起来像书》：" +
+                    "它看起来不是纯文本文件（内容不像文字）。InkSpace 现在只能打开 TXT，" +
+                    "请确认这个文件没有被改成 .txt，或先转换成纯文本再试。",
+            ),
+        )
+
+        val nav = realParserNavigator(TxtParser(), StandardTestDispatcher(testScheduler))
+
+        for (expected in expectations) {
+            val file = materialize(expected)
+
+            // ── 导入路径：直接问单一来源。与绝对期望比，不与打开路径比。
+            val fromImport = BookRejection.of(file)
+            assertEquals(
+                "【导入路径】${expected.fileName} 的类必须恰为绝对期望里那个",
+                expected.exceptionClass,
+                fromImport::class.java,
+            )
+            assertEquals(
+                "【导入路径】${expected.fileName} 的 message 必须逐字等于绝对期望",
+                expected.message,
+                fromImport.message,
+            )
+
+            // ── 打开路径：走生产的 open()。同样与绝对期望比。
+            nav.open(file)
+            val shown = nav.state.value.error
+            assertNull("【打开路径】${expected.fileName} 不得进入阅读页", nav.state.value.reader)
+            assertEquals(
+                "【打开路径】${expected.fileName} 的展示文案必须逐字等于绝对期望",
+                expected.shownByOpenPath,
+                shown,
+            )
+
+            // ── 关系断言（第二半）：只管"两条路径没分岔"，不管"是否一起错"。
+            assertTrue(
+                "两条路径必须是同一份判据：展示文案应以导入路径那句结尾。" +
+                    "实际展示=$shown，导入路径 message=${fromImport.message}",
+                shown!!.endsWith(fromImport.message!!),
+            )
+        }
+    }
+
+    private enum class Fixture { MISSING, ZERO_BYTE, NUL_DENSE }
+
+    /**
+     * R5 的绝对期望值三元组（外加"造哪种夹具"与文件名两个字段）。
+     *
+     * [exceptionClass] 与 [message] 由导入路径满足，[shownByOpenPath] 由打开路径满足；
+     * 三者写在同一行，所以"两边一起错"会打红前两者、"两边分岔"会打红后者。
+     */
+    private data class RejectionExpectation(
+        val fixture: Fixture,
+        val fileName: String,
+        val exceptionClass: Class<out IOException>,
+        val message: String,
+        val shownByOpenPath: String,
+    )
+
+    /** 按 [RejectionExpectation.fixture] 造文件，并**先断言夹具前提成立**再交给被测代码。 */
+    private fun materialize(expected: RejectionExpectation): File = when (expected.fixture) {
+        Fixture.MISSING -> File(tmp.root, expected.fileName).also {
+            assertFalse("夹具前提：${expected.fileName} 必须真的不存在", it.exists())
+        }
+        Fixture.ZERO_BYTE -> tmp.newFile(expected.fileName).also {
+            assertEquals("夹具前提：${expected.fileName} 必须是 0 字节", 0L, it.length())
+        }
+        Fixture.NUL_DENSE -> tmp.newFile(expected.fileName).also {
+            // 4096 字节里 5/8 是 NUL；开头两字节不是 UTF-16 BOM，所以走字节口径。
+            it.writeBytes(ByteArray(4096) { i -> if (i % 8 < 5) 0 else (i % 250 + 1).toByte() })
+            assertFalse("夹具前提：${expected.fileName} 必须被 sniff 拒收", TxtParser().sniff(it))
+        }
     }
 
     // ── 身份哈希与大小守卫的顺序 ────────────────────────────────────────────────
