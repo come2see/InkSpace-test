@@ -11,6 +11,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.pico.spatial.ui.design.PicoTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -111,6 +114,67 @@ class ReaderScreenRelayoutInstrumentedTest {
         // 夹具里没有零长度块，所以"原位置落在新页的 [startAnchor, endAnchor) 内"成立。
         assertTrue("页首不得晚于原位置：${page.startAnchor} vs $anchorBefore", page.startAnchor <= anchorBefore)
         assertTrue("页尾必须晚于原位置：${page.endAnchor} vs $anchorBefore", anchorBefore < page.endAnchor)
+    }
+
+    /**
+     * 底栏**只**显示章节名 + 全书百分比，页码已删除（用户裁决）。
+     *
+     * ⚠️ **它验的是渲染出来的字面，不是真机观感。** `ReaderChrome` 是 private composable，
+     * 纯 JVM 测不到它 —— 纯 JVM 那一侧覆盖的是 `formatBookPercent` 的字面
+     * （`ReaderInputTest` 四条）。本用例补的是"chrome 真的调了它、而且真的不再拼页码"。
+     *
+     * ### 这条断言自带诊断：第一句先证明 SpatialUI 的 `Text` 进得了语义树
+     *
+     * `com.pico.spatial.ui.design.Text` 会不会把文字放进 Compose 语义树，**本轮没有验证过**。
+     * 所以先断言"百分比那个节点存在"：
+     *
+     * - 它红了 ⇒ 大概率是**语义树问题**（SpatialUI 的 `Text` 不上语义），是夹具问题，
+     *   **不是** chrome 回归。那时候把这一条改成读 `vm.state` 而不是查节点。
+     * - 它绿了、而第二句红了 ⇒ 才是真的回归：页码被加回了底栏。
+     */
+    @Test
+    fun theChromeShowsOnlyTheWholeBookPercentAndNoPageNumbers() {
+        val book = ParsedBook(
+            meta = BookMeta(title = "夹具", format = BookFormat.TXT),
+            chapters = listOf(Chapter("第一章", 0)),
+            blocks = List(24) { Paragraph("甲乙丙丁戊".repeat(10)) },
+        )
+        val vm = ReaderViewModel(book, ProgressRepository(InMemoryProgressDao()), BOOK_ID)
+        val flushScope = CoroutineScope(Dispatchers.Main)
+
+        rule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(2.625f)) {
+                PicoTheme {
+                    ReaderScreen(
+                        vm = vm,
+                        typography = Typography(30f, 1.6f, 0f, "instrumented"),
+                        flushScope = flushScope,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.runOnIdle {
+            vm.nextPage()
+            vm.nextPage()
+        }
+        rule.waitForIdle()
+
+        val state = vm.state.value
+        assertTrue("夹具应被拆成多页：${state.pagesInChapter}", state.pagesInChapter > 2)
+
+        // (1) 自诊断：百分比那一格必须查得到。红了先怀疑语义树，不要先怀疑 chrome。
+        val percent = formatBookPercent(state.percent)
+        rule.onNodeWithText(percent).assertExists()
+
+        // (2) 真正的回归哨兵：旧格式的"页内页码"绝不许再出现在任何节点上。
+        val oldPageNumbers = "${state.pageInChapter}/${state.pagesInChapter}"
+        assertEquals(
+            "底栏不得再出现按章页码 '$oldPageNumbers'——用户明确要求去掉具体页数",
+            0,
+            rule.onAllNodesWithText(oldPageNumbers, substring = true)
+                .fetchSemanticsNodes().size,
+        )
     }
 
     private companion object {

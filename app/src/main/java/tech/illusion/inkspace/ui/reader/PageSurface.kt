@@ -3,6 +3,9 @@ package tech.illusion.inkspace.ui.reader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -12,15 +15,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.Text
 import tech.illusion.inkspace.book.Block
 import tech.illusion.inkspace.book.android.ComposeLineBreaker
 import tech.illusion.inkspace.book.android.renderPage
@@ -34,11 +42,52 @@ private val PageHorizontalPadding = 48.dp
 /** 正文区上下留白。 */
 private val PageVerticalPadding = 40.dp
 
-/** 左右各占这么宽的一条竖带作为翻页热区；中间留给将来的划线/选区。 */
-private const val TapZoneFraction = 0.25f
+/** 首次提示遮罩的黑色不透明度。判断值，见 [TapHintOverlay]。 */
+private const val TapHintScrimAlpha = 0.45f
 
 /**
- * 正文区：一块不透明的"纸" + 整页文本 + 左右翻页热区。
+ * 正文区：一块不透明的"纸" + 整页文本 + 左右翻页热区 + 首次进入的热区提示遮罩。
+ *
+ * ### ⚠️ 输入判定一条都不在本函数里
+ *
+ * 落点属于左区/右区/死带、这一下点击是消费遮罩还是翻页、摇杆去抖——**全部**在
+ * `ReaderInput.kt`（[tapZoneOf] / [resolveTap] / [ThumbstickPager] / [axisValueOf]），
+ * 由 `ReaderInputTest` 在纯 JVM 下逐条钉住。本函数只做**渲染与分派**。
+ *
+ * 理由是可测性，不是洁癖：`docs/engineering/device-pipeline.md` §5 实测
+ * **`pico-cli shell input tap` 对空间容器一个事件都送不到**，所以"射线真的点到了左热区"
+ * 只能人工验收。留在这里的判定就只能靠戴头显发现它写错了。
+ *
+ * ### 摇杆左右翻页（spec §7.3）**本轮没有做**，而且是刻意的
+ *
+ * 曾经在这里接过一层 `onKeyEvent` + `focusRequester` + `focusTarget()` 收方向键，
+ * 已于 2026-08-21 按用户裁决**整段移除**（判定层 `ThumbstickPager` / `axisValueOf` 一并删除）。
+ *
+ * 移除的理由与"实现质量"无关，是**三个未验证前提叠加一个未验证风险**：
+ *
+ * 1. PICO 手柄摇杆左右在 Planar `WindowContainer` 里会不会变成 `KEYCODE_DPAD_LEFT/RIGHT`
+ *    到达这里 —— Android 的 `InputReader` 对 HAT 轴做这个合成、对左摇杆的 `AXIS_X/Y` **不**做，
+ *    PICO 的映射未知。
+ * 2. 系统外壳会不会先把摇杆吃掉（面板应用里摇杆常被外壳用来移动/滚动窗口）。
+ * 3. `x > 0` 到底是不是"右"（`ThumbstickValue` 的 KDoc：orientation depends on device mapping）。
+ *
+ * 而为了收键事件必须 `focusTarget()` 抢焦点，那本身又是一个未验证的风险
+ * （会不会影响 `BookPickerSheet` 那个 `BasicSheet` 弹层）。**为一个未验证的功能引入一个
+ * 未验证的风险，不划算。**
+ *
+ * ⚠️ 所以**本函数现在完全不持有焦点**，modifier 链上没有 `focusRequester` /
+ * `focusTarget` / `focusable` / `onKeyEvent` 任何一个。重新做摇杆时先在头显上确认事件形态，
+ * 再决定要不要抢焦点。
+ *
+ * 顺带记下一条**当时核实出来、重做时能省一轮的结论**：SDK 里那个现成的摇杆 API
+ * （`com.pico.spatial.tracking.controller.ControllerTrackingProvider` →
+ * `ControllerActionData.left/right.thumbstickValue`）与 `ControllerActionData` 都标了
+ * **`@RequiredFullSpace`**，注解 KDoc 明说 "Using it outside the 'FullSpace' state may result
+ * in errors or invalid data"。InkSpace 是 `Form.Planar` 的面板应用，**不在 FullSpace**，
+ * 所以那条路走不通。SpatialUI 6.0.0 的 `design`/`foundation`/`platform` sources jar 里
+ * 也**没有**任何摇杆/轴值封装。
+ *
+ * ### 纸面配色
  *
  * 刻意**不使用** `backgroundMaterial`——透出的环境纹理会破坏长文阅读所需的稳定对比度。
  *
@@ -96,6 +145,9 @@ private const val TapZoneFraction = 0.25f
  * @param onTextLayout 正文的 `TextLayoutResult`。生产代码不用它（默认空实现），
  *   它是 instrumented test 唯一能观测到"`BasicText` 实收的约束宽是多少、排了几行、多高"的
  *   入口——那三件事只有 Compose 运行时才知道，靠推理会出错（复审的 Critical-1 就是一例）。
+ * @param hintStore 首次提示那一位的存取。默认从 `LocalContext` 取生产实现，所以
+ *   `ReaderScreen` / `AppRoot` **一行都不用改**（`AppRoot.kt` 是 Task 13 的地盘）。
+ *   instrumented test 注入假件即可控制遮罩显不显示。
  */
 @Composable
 fun PageSurface(
@@ -108,6 +160,7 @@ fun PageSurface(
     onNext: () -> Unit,
     modifier: Modifier = Modifier,
     onTextLayout: (TextLayoutResult) -> Unit = {},
+    hintStore: ReaderHintStore = rememberReaderHintStore(),
 ) {
     val paper = LocalInkPaper.current
     val density = LocalDensity.current
@@ -160,6 +213,10 @@ fun PageSurface(
     val prev by rememberUpdatedState(onPrev)
     val next by rememberUpdatedState(onNext)
 
+    // 遮罩可见性。初值从 hintStore 读一次——"整个安装期一次"由那一位保证，不由这个状态保证。
+    // remember(hintStore) 而不是 remember(Unit)：注入了新 store（用例）就该重读那一位。
+    var hintVisible by remember(hintStore) { mutableStateOf(shouldShowTapHint(hintStore)) }
+
     if (textWidthPx != null && textHeightPx != null) {
         LaunchedEffect(textWidthPx, textHeightPx) { onTextAreaChanged(textWidthPx, textHeightPx) }
     }
@@ -171,10 +228,16 @@ fun PageSurface(
             .onSizeChanged { containerSize = it }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    when {
-                        offset.x < size.width * TapZoneFraction -> prev()
-                        offset.x > size.width * (1f - TapZoneFraction) -> next()
-                        else -> Unit
+                    // 判定在 resolveTap 里，这里只分派。★ 遮罩可见时永不翻页，
+                    // 理由见 resolveTap 的 KDoc。
+                    when (resolveTap(offset.x, size.width, hintVisible)) {
+                        TapOutcome.Prev -> prev()
+                        TapOutcome.Next -> next()
+                        TapOutcome.DismissHint -> {
+                            hintVisible = false
+                            hintStore.markTapHintShown()
+                        }
+                        TapOutcome.None -> Unit
                     }
                 }
             },
@@ -190,8 +253,82 @@ fun PageSurface(
                 onTextLayout = onTextLayout,
             )
         }
+        if (hintVisible) TapHintOverlay()
     }
 }
+
+/**
+ * 首次进入阅读页的热区提示：左右两块黑色半透明遮罩，分别标注「上一页」「下一页」。
+ *
+ * ## 遮罩的价值就是"它盖住的正好是热区"
+ *
+ * 所以它按 [TAP_ZONE_FRACTION] 分三栏：左 40% 盖住、**中间 20% 露出来**、右 40% 盖住。
+ * 中间那条不盖不是省事——**露出来的那条就是死带的可视化**。若整屏一层遮罩再画两个字，
+ * 用户看到的是"哪里都能点"，恰好是错的。判定与遮罩读的是**同一个**
+ * [TAP_ZONE_FRACTION] 常量，所以边界不可能对不上。
+ *
+ * ## 参数都是判断值
+ *
+ * `alpha = 0.45f`（[TapHintScrimAlpha]）：**选低（比如 0.2）的代价**是在米黄/夜间纸主题上
+ * 看不出边界，遮罩白出现一次；**选高（比如 0.75）的代价**是把正文遮死，用户第一眼看到的
+ * 不是自己的书而是一块黑板。0.45 应当能让文字压住底下的正文而仍看得见正文轮廓。
+ * 文字用 `PicoTheme.typography.titleMedium` + 纯白，因为它压在黑遮罩上，不能跟随
+ * `LocalInkPaper.ink`（夜间纸的 ink 本身就是浅色，压在黑上会糊）。
+ *
+ * **以上每一个数都只能人工验。哨兵状态：无**——本仓库没有任何断言能判断"0.45 好不好看"。
+ * 人工核对清单见 [PageSurface] 的 KDoc 与本函数下方。
+ *
+ * ## 它不消费点击
+ *
+ * 两块遮罩都**不挂** `pointerInput`/`clickable`。点击整个交给父 `Box` 那一个
+ * `detectTapGestures` 处理，由 [resolveTap] 判定；于是"点掉遮罩的那一下不翻页"只有
+ * **一个**落点，不会出现"遮罩自己消费了一半、父节点又翻了页"这类两处各写一半的裂缝。
+ *
+ * ## ⚠️ 人工核对清单（本轮一条都没验）
+ *
+ * 1. 遮罩真的出现在**首次**进入阅读页时，且**点一下就消失、且没有翻页**（底栏百分比不动）。
+ * 2. 退出应用再进 ⇒ **不再出现**（`commit()` 落盘生效）。
+ * 3. 左右两块的边界看起来是 40%/20%/40%，中间那条确实透出正文。
+ * 4. 「上一页」「下一页」四个字在遮罩上读得清（三套纸主题各看一遍）。
+ * 5. 射线**能**点到遮罩覆盖的位置（遮罩不消费点击，理论上应当穿透到父节点；
+ *    未验证空间容器里的 hit-test 是否如此）。
+ */
+@Composable
+private fun TapHintOverlay() {
+    Row(modifier = Modifier.fillMaxSize()) {
+        HintZone(label = "上一页", weight = TAP_ZONE_FRACTION)
+        // 死带：不盖，露出正文。它就是"这里点了不翻页"的可视化。
+        Box(modifier = Modifier.weight(1f - 2f * TAP_ZONE_FRACTION))
+        HintZone(label = "下一页", weight = TAP_ZONE_FRACTION)
+    }
+}
+
+/** 遮罩的一块。[weight] 用 [TAP_ZONE_FRACTION] 表述，与判定共用同一个常量。 */
+@Composable
+private fun RowScope.HintZone(label: String, weight: Float) {
+    Box(
+        modifier = Modifier
+            .weight(weight)
+            .fillMaxHeight()
+            .background(Color.Black.copy(alpha = TapHintScrimAlpha)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = label, color = Color.White, style = PicoTheme.typography.titleMedium)
+    }
+}
+
+/**
+ * 生产用的 [ReaderHintStore]：从 `LocalContext` 建一个 `SharedPreferences` 实现。
+ *
+ * `remember(context)` 而不是每次重组新建：`getSharedPreferences` 会走一次文件读，
+ * 而这一位一辈子只变一次。
+ */
+@Composable
+private fun rememberReaderHintStore(): ReaderHintStore {
+    val context = LocalContext.current
+    return remember(context) { SharedPreferencesReaderHintStore.of(context) }
+}
+
 
 /**
  * 把文本约束到**恰好** [widthPx] 个像素宽、**不给高度上限**，并按整数 px 偏移摆放到内边距之后。
