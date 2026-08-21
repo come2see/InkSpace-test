@@ -44,6 +44,10 @@ dependencies {
     implementation(project(":book-core"))
     implementation(project(":book-android"))
     implementation(project(":data"))
+    // M2 Task 4：BookImporter 消费 FileSource / SourceEntry / SourcePath，生产接线要
+    // LocalFileSource.localFile。用 implementation 而不是 api——:source 的类型只出现在
+    // :app 内部（BookImporter 的构造参数），没有别的模块依赖 :app。
+    implementation(project(":source"))
     implementation(libs.androidx.core.ktx)
     implementation(platform(libs.spatial.bom))
     implementation(libs.spatial.core)

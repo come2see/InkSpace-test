@@ -49,8 +49,15 @@ class BookRejectionTest {
      * `de389cd` 修掉的那个 bug 的正面用例：`sniff` 对"不是常规文件"也返回 `false`，直接映射成
      * "格式不支持"就会对点开一本刚被 `rm` 掉的书的用户**说错话**。
      *
-     * 变异对照：删掉 [BookRejection.of] 的 `!file.isFile ->` 那一行 ⇒ 落到 `else` ⇒
-     * 类变成 `UnsupportedBookFormatException`、message 变成"内容不像文字"那句 ⇒ 红。
+     * 变异对照（M2 Task 4 实测，⚠️ **原先这里写的因果是错的**）：删掉 [BookRejection.of] 的
+     * `!file.isFile ->` 那一行 ⇒ **落到 `length() == 0L`，不是落到 `else`**（不存在的文件
+     * `length()` 也返回 `0`，这正是 [theBranchOrderIsLoadBearingBecauseAMissingFileAlsoHasZeroLength]
+     * 那条顺序哨兵的前提）。于是类变成 `EmptyBookFileException`、message 变成
+     * "这个文件是空的（0 字节），没有内容可读。" ⇒ 红。实测失败消息：
+     * `类必须恰为 BookFileMissingException，实际：tech.illusion.inkspace.EmptyBookFileException`。
+     *
+     * 这一格全 `:app` **红 8 条**。原文说的"落到 `else`、变成'内容不像文字'"要 `length()`
+     * 也一起被改坏才成立 —— 别照它推理。
      */
     @Test
     fun aMissingFileIsClassifiedAsBookFileMissing() {
