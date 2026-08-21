@@ -1,7 +1,26 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.compose.compiler)
+}
+
+/**
+ * 发布签名信息来自 `keystore.properties`（仓库根，**已被 `.gitignore` 排除**）。
+ *
+ * 为什么不内联进本文件：**这是公开仓库**。口令一旦入库，git 历史里就永久留着，
+ * 换 keystore 也补不回来 —— 任何人 clone 都能签出一个 `applicationId` 与本应用
+ * 相同的包。
+ *
+ * 文件缺失时**不报错**，只是不注册 `release` 签名配置，于是 `assembleRelease`
+ * 产出未签名包。这是刻意的：CI 与其他开发者没有这份口令，缺它不该让整个
+ * 构建配置阶段失败。判断"包到底签没签"不要看构建是否成功，要看
+ * `apksigner verify`（见下方 `signingConfigs` 注释）。
+ */
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -19,13 +38,35 @@ android {
         ndk { abiFilters.add("arm64-v8a") }
     }
 
+    signingConfigs {
+        // 只在 keystore.properties 存在时注册，理由见文件顶部 keystoreProps 的 KDoc。
+        //
+        // 验证签名是否真的生效（**不要**用"构建成功"当判据 —— 缺口令时它同样成功，
+        // 只是产出未签名包）：
+        //   apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+        // 期望看到 key0 的证书；SHA-256 指纹应为
+        //   13:11:AF:BE:F7:1E:1C:CD:4B:BF:D1:23:38:93:CA:2E:BA:0A:27:07:C3:2E:7A:CC:A7:29:59:03:18:85:2B:72
+        if (keystoreProps.getProperty("storeFile") != null) {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // 保持 false。分叉版 Compose 与 Spatial SDK 走大量反射与生成代码，
+            // 开启压缩需要一套自己的 keep 规则，而本项目**没有真机验证过压缩后的包**。
+            // 要开必须先在头显上跑一遍完整闭环，别只看构建通过。
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {
