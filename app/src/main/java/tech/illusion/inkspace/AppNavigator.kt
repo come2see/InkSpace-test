@@ -226,12 +226,26 @@ class AppNavigator(
      * 32MiB 守卫是唯一会拒收大文件的地方。反过来（本方法早先就是反的）意味着一个 33MiB 的文件
      * 要白算一次全量哈希才报"文件太大"，用户看到可见延迟。这是性能而非正确性，但顺序是免费的。
      * 哨兵：`anOversizedFileIsRejectedWithoutHashingIt`。
+     *
+     * ### ★ [displayTitle]：为什么打开一个文件还要额外告诉它"这本书叫什么"
+     *
+     * Task 4 实测出的缺口：导入的副本按**内容哈希**定名（`<bookId>.txt`），而本方法原先
+     * 两处都取 `file.nameWithoutExtension` ⇒ 用户看到"正在打开《3a5f…》…"与
+     * "无法打开《3a5f…64 位十六进制…》：…"。文件名在这条路径上**不再是**人认得的名字，
+     * 所以显示名必须由调用方给。`:app` 的书库页给的是
+     * [tech.illusion.inkspace.data.BookEntity.title]（`parseMeta` 在**源文件**上取的那个）。
+     *
+     * ⚠️ 默认值 `file.nameWithoutExtension` **不是**那个已被删掉的
+     * `BookRepository.titleOrder` 默认值那种陷阱：对"文件名就是用户起的名字"的调用方
+     * （`DevShelfScreen` 列的是 `adb push` 上去的源文件）它是**正确**取值，不是"某个凑数的值"。
+     * 陷阱只发生在哈希命名的副本上，而那种副本**只从书库页来**，那里显式传 `title`。
+     * 哨兵：`theDisplayTitleComesFromTheCallerSoAHashNamedCopyDoesNotLeakHex`。
      */
-    suspend fun open(file: File) = gate.withLock {
+    suspend fun open(file: File, displayTitle: String = file.nameWithoutExtension) = gate.withLock {
         // ① 前向护栏：换书前 await 一次 flush。当前 UI 走不到，M2 会让它变成主路径。见类 KDoc。
         _state.value.reader?.let { flushBestEffort(it.vm) }
 
-        _state.value = AppState(opening = file.nameWithoutExtension)
+        _state.value = AppState(opening = displayTitle)
 
         // ② 解析隔离。runCatching 里全是非 suspend 调用，所以它不会吞掉 CancellationException。
         //    四件事的顺序见本方法 KDoc，别重排：sniff（判能不能开，只读 4096 字节）→
@@ -248,7 +262,7 @@ class AppNavigator(
 
         _state.value = loaded.fold(
             onSuccess = { (id, book) -> AppState(reader = OpenBook(id, book, readerFactory(book, id))) },
-            onFailure = { cause -> AppState(error = openFailureMessage(file, cause)) },
+            onFailure = { cause -> AppState(error = openFailureMessage(displayTitle, cause)) },
         )
     }
 
@@ -475,9 +489,17 @@ class BlankBookFileException(
  * `FileNotFoundException` 如今只能从 `isFile` 通过之后、`readBytes()` / `contentHash()` 的
  * `inputStream()` 执行之前那个 TOCTOU 窗口里漏出来（或者权限问题），也就是**理论可达、
  * 实践上罕见**。上面换成了三个**当前真实可达**的例子。
+ *
+ * ### ⚠️ 第一个参数是**书名**，不再是 `File`（Task 12 改）
+ *
+ * 原签名是 `(file: File, cause: Throwable)`，书名取 `file.nameWithoutExtension`。
+ * 那在导入通道落地之后就是错的：副本按内容哈希定名，《书名》位置漏出一串十六进制
+ * （Task 4 用一条断言钉住了当时的现状，并注明"修法在展示层"）。
+ * **把 `File` 换成 `String` 是承重的**：留着 `File` 参数，就一定会有人再从它身上取名字。
+ * 现在这个函数**拿不到文件**，所以它无从取错。
  */
-internal fun openFailureMessage(file: File, cause: Throwable): String =
-    "无法打开《${file.nameWithoutExtension}》：" + (cause.message ?: cause::class.java.simpleName)
+internal fun openFailureMessage(displayTitle: String, cause: Throwable): String =
+    "无法打开《$displayTitle》：" + (cause.message ?: cause::class.java.simpleName)
 
 /**
  * 文件内容的 SHA-256，小写十六进制。用作 `bookId`。

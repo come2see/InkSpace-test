@@ -36,13 +36,22 @@ sealed interface LibraryItem {
  *
  * @param titleOrder 书名比较器。**必须由应用侧注入** —— SQL 的 `COLLATE NOCASE` 只对 ASCII
  *   生效、`COLLATE LOCALIZED` 是 Android 特有且随 locale 变，两者都违反双平台规则
- *   （见 [BookDao.libraryUnordered]）。Task 6 的 `FileNameOrder` 就装在这个位置；
- *   默认值只是 `String` 的自然序，**不是**产品要的顺序。
+ *   （见 [BookDao.libraryUnordered]）。生产取值是 `:app` 的 `LibraryTitleOrder`。
+ *
+ *   ### ⚠️ 这个参数**没有默认值**，那是故意的（Task 12 把默认值删了）
+ *
+ *   它原先是 `Comparator { a, b -> a.compareTo(b) }`，而**同一段 KDoc 里就写着**
+ *   "必须由应用侧注入"、"默认值……**不是**产品要的顺序"。两句话互相否定：有默认值意味着
+ *   接线时漏掉这个参数**不会编译失败**，症状是"中文书名排序看起来乱但不报错"——没有任何
+ *   断言会红，因为纯 JVM 的 [BookRepositoryTest] 一直是显式注入的（它注入倒序，正是为了
+ *   证明"用了注入的那个"），于是默认值那条路径**从未被任何用例走过**。
+ *
+ *   删掉默认值之后，漏注入是**编译错误**。这是把一条"靠人记住"的约定换成一条构造上的约束。
  */
 class BookRepository(
     private val bookDao: BookDao,
     private val failureDao: ImportFailureDao,
-    private val titleOrder: Comparator<String> = Comparator { a, b -> a.compareTo(b) },
+    private val titleOrder: Comparator<String>,
 ) {
 
     /**

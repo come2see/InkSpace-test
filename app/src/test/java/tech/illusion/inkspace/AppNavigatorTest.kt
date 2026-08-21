@@ -172,6 +172,123 @@ class AppNavigatorTest {
         },
     )
 
+    // ── Task 12：展示名由调用方给 ─────────────────────────────────────────────
+
+    /**
+     * ★ **书名位置不许漏出内容哈希。** 这是 Task 4 实测出的缺口，修法在展示层。
+     *
+     * ### 缺口的形状
+     *
+     * 导入的副本按**内容哈希**定名（`<bookId>.txt`，见 `BookImporter`），而 [open] 原先
+     * 两处都取 `file.nameWithoutExtension` ⇒ 用户看到"正在打开《3a5f…64 位十六进制…》…"
+     * 与"无法打开《3a5f…》：这个文件里没有可读的文字"。文件名在导入通道落地之后
+     * **不再是**人认得的名字。
+     *
+     * ### 修法：[open] 的第二个参数
+     *
+     * 展示名由**调用方**给。书库页给的是 `BookEntity.title`（`parseMeta` 在**源文件**上取的
+     * 那个名字），见 `LibraryScreen` 与 `displayTitle`。本条钉住两处泄漏点都被这一个参数关掉。
+     *
+     * ### 三个断言各管一件事，缺一不可
+     *
+     * 1. `opening` 用的是传进来的名字（"正在打开《…》…"那一处）；
+     * 2. `error` 的《》里是传进来的名字（`openFailureMessage` 那一处）；
+     * 3. **哈希一个字符都没漏出去** —— 这一半是承重的：没有它，把
+     *    `openFailureMessage` 写成恒返回 `"无法打开《三国演义》：…"` 也能让第 2 条绿。
+     *
+     * ### 变异对照（实测，两个变异各自的真实红集）
+     *
+     * ⚠️ 初版这里写的是"**红一格**"，**实测是红 2 条**。红集写成集合而不是"恰好一条"：
+     * 后者会在别人加用例时静默变成假话。
+     *
+     * **变异 A**：把 [openFailureMessage] 的调用改回
+     * `openFailureMessage(file.nameWithoutExtension, cause)` ⇒ 红集 =
+     * `{本条, BookImporterTest 里那条 KNOWN LIMITATION - a whitespace only file …}`。
+     * 第二条是 Task 4 那条用例 —— 它现在也走 `open(…, displayTitle = imported.title)`，
+     * 所以同一个回退会同时打红它。两条消息逐字：
+     *
+     * ```text
+     * 《》里必须是调用方给的书名，不是文件名。实际：无法打开《3a5f0c1e9b7d4a628f31c05e7a94d6b2
+     * 8e1f4c0d9a35b7e6f2814c9d0b3a5e7f》：测试夹具的解析故障
+     *
+     * 书名位置必须是 title 而不是 bookId。实际：无法打开《c951654ccd24b7d4a94c026f26641adccbe
+     * 9ca53ee44e953d17c5baab4ec051a》：这个文件里没有可读的文字，它可能只包含空格和换行。
+     * ```
+     *
+     * **变异 B**：只把 `opening` 那一处改回 `file.nameWithoutExtension` ⇒ 红集 = `{本条}`，
+     * 消息是第 1 条断言的
+     * `"正在打开《…》"用的必须是调用方给的书名 expected:<三国演义> but was:<3a5f…>`。
+     *
+     * ⇒ 两处泄漏点**各有一条断言**，修一处漏一处会被抓到；而 A 与 B 的红集不同，
+     * 所以"红了"之后能读出漏的是哪一处。
+     */
+    @Test
+    fun theDisplayTitleComesFromTheCallerSoAHashNamedCopyDoesNotLeakHex() = runTest {
+        val hash = "3a5f0c1e9b7d4a628f31c05e7a94d6b28e1f4c0d9a35b7e6f2814c9d0b3a5e7f"
+        // 逐字复现导入通道的产物：副本以内容哈希命名。File 只当"名字 + 身份"用，不碰磁盘。
+        val copy = File("$hash.txt")
+        // ⚠️ `opening` 那一帧**不能**用 `launch { open(…) } + runCurrent()` 去观测：
+        // parseDispatcher 与 runTest 自己的 dispatcher 是**同一个**，于是
+        // `withContext(parseDispatcher)` 一次也不 dispatch，整个 open 在一次 runCurrent 里跑完，
+        // 读到的 state 已经是最终的 error 帧（实测：`expected:<三国演义> but was:<null>`）。
+        // 所以从**解析器内部**观测 —— 那一刻正是 open 的第 ② 步，state 恰是 opening 帧。
+        var openingWhileParsing: String? = "«解析器没被调用»"
+        var navRef: AppNavigator? = null
+        val nav = navigator(
+            mapOf(
+                "$hash.txt" to {
+                    openingWhileParsing = navRef!!.state.value.opening
+                    error("测试夹具的解析故障")
+                },
+            ),
+            StandardTestDispatcher(testScheduler),
+        )
+        navRef = nav
+
+        nav.open(copy, displayTitle = "三国演义")
+
+        assertEquals(
+            "\"正在打开《…》\"用的必须是调用方给的书名",
+            "三国演义",
+            openingWhileParsing,
+        )
+
+        val shown = nav.state.value.error
+        assertNotNull(shown)
+        assertTrue(
+            "《》里必须是调用方给的书名，不是文件名。实际：$shown",
+            shown!!.startsWith("无法打开《三国演义》："),
+        )
+        assertFalse(
+            "内容哈希一个字符都不许出现在面向用户的文案里。实际：$shown",
+            shown.contains(hash),
+        )
+    }
+
+    /**
+     * 反向的一半：**不传** [displayTitle] 时它回落到 `file.nameWithoutExtension`。
+     *
+     * 这不是在钉一个 bug，而是在钉那个默认值的**适用范围**：对"文件名就是用户起的名字"的
+     * 调用方（`DevShelfScreen` 列的是 `adb push` 上去的源文件）它是**正确**取值。
+     * 哈希命名的副本**只从书库页来**，那里显式传 `title`（上一条用例）。
+     *
+     * 没有这一条，把默认值改成常量（例如 `"这本书"`）不会有任何东西变红。
+     */
+    @Test
+    fun withoutADisplayTitleItFallsBackToTheFileName() = runTest {
+        val nav = navigator(
+            mapOf("三国演义.txt" to { error("测试夹具的解析故障") }),
+            StandardTestDispatcher(testScheduler),
+        )
+
+        nav.open(File("三国演义.txt"))
+
+        assertEquals(
+            "无法打开《三国演义》：测试夹具的解析故障",
+            nav.state.value.error,
+        )
+    }
+
     private val fileA = File("A.txt")
     private val fileB = File("B.txt")
 

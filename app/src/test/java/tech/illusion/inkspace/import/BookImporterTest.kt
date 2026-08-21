@@ -188,12 +188,18 @@ class BookImporterTest {
      * 源文件名会撞：两个不同目录下的 `未命名.txt` 会互相覆盖，第二本导进来就把第一本的正文
      * 换掉了（而 `bookId` 不同 ⇒ 书库里两张卡片指向同一份内容）。
      *
-     * 变异对照（实测）：把 `dest` 改成 `File(destDir, entry.name)` ⇒ **红 2 条**，本条的消息是
+     * 变异对照（Task 4 实测）：把 `dest` 改成 `File(destDir, entry.name)` ⇒ 当时**红 2 条**，
+     * 本条的消息是
      * `副本名 = <内容哈希>.<源扩展名> expected:<b8b8de5e….txt> but was:<随便什么名字.txt>`。
      *
-     * ⚠️ 另一条红是 I7 里那句"书名位置漏的是 bookId"——它反过来说明这个取名方式的**代价**：
-     * 按哈希取名躲开了撞名，却让 `openFailureMessage` 的《书名》位置漏出一串十六进制。
-     * 两者是同一个决定的两面，见 I7 的注释。
+     * ⚠️ **"红 2 条"这个数字已被 Task 12 改掉，现在是红 1 条（只有本条）。** 第二条红原先是
+     * I7 里那句"书名位置漏的是 bookId"——它反过来说明这个取名方式的**代价**：按哈希取名躲开了
+     * 撞名，却让 `openFailureMessage` 的《书名》位置漏出一串十六进制。
+     *
+     * Task 12 修掉了那个代价：展示名改由**调用方**传（`AppNavigator.open` 的 `displayTitle`，
+     * 书库页传 `BookEntity.title`），于是《书名》位置**不再与副本文件名有任何关系** ⇒
+     * 这个变异对 I7 那条已经零鉴别力。**代价与取名方式解耦了，所以"同一个决定的两面"
+     * 这句话也不再成立。** 见 I7 里那段注释与 `openFailureMessage` 的 KDoc。
      */
     @Test
     fun theCopyIsNamedByItsContentHash() = runTest {
@@ -606,7 +612,17 @@ class BookImporterTest {
                 parseDispatcher = StandardTestDispatcher(testScheduler),
                 bookIdOf = { imported.bookId },
             )
-            nav.open(imported.destFile)
+            // ★ **Task 12 修掉的那条缺口就在这两行之间。**
+            //
+            // 原先这里是 `nav.open(imported.destFile)`，于是 openFailureMessage 从 File 取
+            // nameWithoutExtension ⇒ 副本按内容哈希定名 ⇒ 用户看到"无法打开《<64 位十六进制>》"。
+            // 当时那条断言钉的是**缺口现状**（`shown.startsWith("无法打开《${imported.bookId}》：")`），
+            // 并注明"修法在展示层（Task 12/13 手上有 BookEntity.title）"。
+            //
+            // 修法就是 open 的第二个参数：展示名由**调用方**给，书库页给的是 BookEntity.title
+            // （= parseMeta 在**源文件**上取的名字，也就是这里的 imported.title）。
+            // 本行逐字复现书库页的调用方式。
+            nav.open(imported.destFile, displayTitle = imported.title)
 
             assertNull("那张卡片永远打不开", nav.state.value.reader)
             val shown = nav.state.value.error
@@ -615,13 +631,16 @@ class BookImporterTest {
                 "失败原因必须是 BlankBookFileException 那句话，实际：$shown",
                 shown!!.endsWith("这个文件里没有可读的文字，它可能只包含空格和换行。"),
             )
-            // ⚠️ 顺带钉住一条**新暴露**的缺口：openFailureMessage 的书名取自 File 的
-            // nameWithoutExtension，而副本按内容哈希定名 ⇒ 用户看到的是"无法打开《<40 位十六进制>》"。
-            // 这是"副本按哈希定名"带出来的代价，修法在展示层（Task 12/13 手上有 BookEntity.title），
-            // 不在这里。谁修掉它，本条会红 —— 那时请一起改这段注释。
+            // ★ 缺口已修：《》里是用户认得的书名，不是一串十六进制。
             assertTrue(
-                "已知缺口：书名位置漏的是 bookId。实际：$shown",
-                shown.startsWith("无法打开《${imported.bookId}》："),
+                "书名位置必须是 title 而不是 bookId。实际：$shown",
+                shown.startsWith("无法打开《只有空行》："),
+            )
+            // 反向对照，**这一半是承重的**：没有它，把 openFailureMessage 改成恒返回
+            // "无法打开《只有空行》：…" 之类的写法也能让上面那条绿。断的是"哈希一个字符都没漏出去"。
+            assertFalse(
+                "bookId 不许出现在任何面向用户的文案里。实际：$shown",
+                shown.contains(imported.bookId),
             )
             assertEquals(
                 "打开失败不该改动书库里的副本",
