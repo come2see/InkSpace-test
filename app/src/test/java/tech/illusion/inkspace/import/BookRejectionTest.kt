@@ -8,6 +8,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import tech.illusion.inkspace.BookFileMissingException
+import tech.illusion.inkspace.BookFileUnreadableException
 import tech.illusion.inkspace.EmptyBookFileException
 import tech.illusion.inkspace.book.TxtParser
 import tech.illusion.inkspace.book.UnsupportedBookFormatException
@@ -182,6 +183,23 @@ class BookRejectionTest {
      *   变成一个可读的单点。
      *
      * ⚠️ 本条**不修改也不复制** `sniff` 的判据，只是把它当黑盒问四次。
+     *
+     * ### ★ M2 Task 11 补了第四个成因：**读不动**（分类器 3 类 → 4 类）
+     *
+     * 那一支是审查项：设备实测未授权时 `isFile` 为 `true`、`length()` 是真实长度，于是这样的
+     * 文件穿过前两道闸落到 `else`，被说成"内容不像文字"——**说错**。新分支
+     * [BookRejection.of] 的 `!readsAtLeastOneByte` + 新类
+     * [tech.illusion.inkspace.BookFileUnreadableException] 修的就是它。
+     *
+     * ⚠️ **但第四格问不了 `sniff`，而且这不是笔误。** `TxtParser.sniff` 的第二行是
+     * `readBytesUpTo(4096)`，它直通 `inputStream()` ⇒ 对读不动的文件 `sniff` **抛异常**
+     * 而不是返回 `false`。所以上面那三条 `assertFalse` 只能是三条；第四格改成断言
+     * "它抛了"。**这正是 `BookImporter` 第 ② 步（`probeReadable` 前置）与
+     * `AppNavigator.sniffOrClassify` 存在的全部理由**——若第四格也只是返回 `false`，
+     * 那两处都不必要。
+     *
+     * 派发把这条写成"补一行、`distinct().size` 从 3 改 4"。前半对，后半也对，
+     * 但**它没提第四格的 `sniff` 会抛**——照那句字面写会得到一条抛异常而非变红的用例。
      */
     @Test
     fun theSniffGateCannotTellTheseThreeApartButTheClassifierCan() {
@@ -191,29 +209,91 @@ class BookRejectionTest {
         val empty = tmp.newFile("空的.txt")
         val binary = tmp.newFile("二进制.txt")
         binary.writeBytes(nulDenseBytes())
+        val unreadable = tmp.newFile("读不动.txt")
+        unreadable.writeBytes("内容其实是好的，只是读不到。\n".toByteArray())
         val text = tmp.newFile("正常.txt")
         text.writeBytes("第一段\n\n第二段\n".toByteArray())
 
-        assertFalse("文件不存在 ⇒ sniff false（成因①）", parser.sniff(missing))
-        assertFalse("零字节 ⇒ sniff false（成因②）", parser.sniff(empty))
-        assertFalse("内容不像文本 ⇒ sniff false（成因③）", parser.sniff(binary))
-        assertTrue("反向对照：正常文本必须 true，否则上面三条零鉴别力", parser.sniff(text))
+        assertTrue(
+            "夹具前提：这个平台必须真的支持撤销读权限，否则第四格零鉴别力",
+            unreadable.setReadable(false, false),
+        )
+        try {
+            assertFalse("文件不存在 ⇒ sniff false（成因①）", parser.sniff(missing))
+            assertFalse("零字节 ⇒ sniff false（成因②）", parser.sniff(empty))
+            assertFalse("内容不像文本 ⇒ sniff false（成因③）", parser.sniff(binary))
+            assertTrue(
+                "读不动 ⇒ sniff **抛**而不是返回 false（成因④）。这就是 probeReadable 前置的理由",
+                runCatching { parser.sniff(unreadable) }.isFailure,
+            )
+            assertTrue("反向对照：正常文本必须 true，否则上面几条零鉴别力", parser.sniff(text))
 
-        val classes = listOf(missing, empty, binary).map { BookRejection.of(it)::class.java }
-        assertEquals(
-            "分类器必须把这三个成因分成三个**互不相同**的类，实际：${classes.map { it.simpleName }}",
-            3,
-            classes.distinct().size,
-        )
-        assertEquals(
-            "而且恰好是这三个类，按这个顺序",
-            listOf(
-                BookFileMissingException::class.java,
-                EmptyBookFileException::class.java,
-                UnsupportedBookFormatException::class.java,
-            ),
-            classes,
-        )
+            // 夹具前提：成因④ 必须真的穿过前两道闸，否则这一格测的是别的东西。
+            assertTrue("④ 的 isFile 必须仍为 true", unreadable.isFile)
+            assertTrue("④ 的 length() 必须仍是真实字节数", unreadable.length() > 0L)
+
+            val classes = listOf(missing, empty, binary, unreadable)
+                .map { BookRejection.of(it)::class.java }
+            assertEquals(
+                "分类器必须把这四个成因分成四个**互不相同**的类，实际：${classes.map { it.simpleName }}",
+                4,
+                classes.distinct().size,
+            )
+            assertEquals(
+                "而且恰好是这四个类，按这个顺序",
+                listOf(
+                    BookFileMissingException::class.java,
+                    EmptyBookFileException::class.java,
+                    UnsupportedBookFormatException::class.java,
+                    BookFileUnreadableException::class.java,
+                ),
+                classes,
+            )
+        } finally {
+            unreadable.setReadable(true, true)
+        }
+    }
+
+    /**
+     * ★ **不可读那一支的两句文案，逐字，两支都钉。**
+     *
+     * 这条与上面那条的分工：那条钉"是四个不同的类"，本条钉"跟用户说的那句话对不对"。
+     * 两支必须分开钉——它们的**下一步动作不同**（一支要跳系统设置，一支明确不要），
+     * 而只钉类名对"两支文案调换了"零鉴别力。
+     *
+     * 变异对照：把 [tech.illusion.inkspace.BookFileUnreadableException] 里那个
+     * `if (storagePermissionMissing)` 的两支交换 ⇒ 本条红两次
+     * （两个 `assertEquals` 各一次），而 R4 与 R5 全绿——**这正是本条存在的理由**。
+     */
+    @Test
+    fun theUnreadableBranchSaysDifferentThingsDependingOnWhetherPermissionIsMissing() {
+        val locked = tmp.newFile("没有权限读的书.txt")
+        locked.writeBytes("内容其实是好的，只是读不到。\n".toByteArray())
+        assertTrue("夹具前提：平台支持撤销读权限", locked.setReadable(false, false))
+        try {
+            val denied = BookRejection.of(locked, storageGranted = { false })
+            val granted = BookRejection.of(locked, storageGranted = { true })
+
+            assertEquals(BookFileUnreadableException::class.java, denied::class.java)
+            assertEquals(BookFileUnreadableException::class.java, granted::class.java)
+
+            assertEquals(
+                "未授权那一支必须指向「允许访问全部文件」——跳转由权限门做，本类不起 Intent",
+                "读不到这个文件——InkSpace 还没有「访问全部文件」的权限。请先允许 InkSpace 访问全部文件，再回来重试。",
+                denied.message,
+            )
+            assertEquals(
+                "已授权那一支**不得**引导去系统设置：权限已经给了，跳过去只会让人困惑",
+                "读不到这个文件，它可能已被移走或删除，也可能在一个 InkSpace 打不开的目录里。",
+                granted.message,
+            )
+            assertFalse(
+                "已授权那一支不许提权限二字，否则用户会白跑一趟设置。实际：${granted.message}",
+                granted.message!!.contains("权限"),
+            )
+        } finally {
+            locked.setReadable(true, true)
+        }
     }
 
     // ── R6：分类器不是 sniff 的镜像 ─────────────────────────────────────────────
