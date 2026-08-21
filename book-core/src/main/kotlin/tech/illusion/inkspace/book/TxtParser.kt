@@ -13,6 +13,63 @@ import java.io.File
 private val BLANK_LINE_SEPARATOR = Regex("\n[" + REGEX_WHITESPACE_CLASS + "]*\n")
 
 /**
+ * 空行占比**达到**这个比例，就认为"空行是这本书的系统性段落分隔符"，走空行模式；否则空行只是
+ * 偶发出现（章节间的分隔之类），退回逐行模式。口径是 `ratio >= THRESHOLD ⇒ 空行模式`，
+ * 所以**恰好等于阈值走空行模式**（与同文件 [NUL_RATIO_THRESHOLD] 的 `<` 方向相反，两处各自
+ * 逐字交代，别互相类推）。占比的算法见 [TxtParser.blankLineRatioOf]。
+ *
+ * ## 判别的量是"空行是不是一个系统性的分隔符"，不是"块里有几行"
+ *
+ * 这一条要先说清楚，因为最顺手的那个判据是**错的**：不能用"平均每块行数"之类的量。
+ * 段间空行 + **段内硬换行**是一种合法排版（`real1` 就是那种，[ChapterSplitter] 的 Critical-2
+ * 当初专门为它把章节判定改成"取段落首行"，见 `docs/engineering/book-core-contracts.md`），
+ * 它的块天然就有很多行。"平均每块行数 > 3 就切换到逐行"会**打坏一个已经验证过的格式**。
+ * 空行占比问的是另一个问题——"空行在这本书里承担分隔职责吗"——那个问题才是这里要判的。
+ *
+ * ## 实测（**测量值**，三个点，含出处指纹）
+ *
+ * 语料**不在仓库里**（有版权）。测试夹具是按形状自造的小样本，真实语料只留指纹：
+ *
+ * | 语料 | 指纹 / 结构 | 总行 | 空行 | 空行占比 |
+ * |---|---|---|---|---|
+ * | `real1`（已验证语料）| sha256 `e8d54bb1c5403c1bf9448f3fde0e953e06335837c5a96624b2049f12e7e7d0c5`，5,934,305 字节，GBK 无 BOM，纯 LF，空行模式 39,466 块 / 414 章 | 79,142 | 39,626 | **50.07%** |
+ * | 《白夜行》| sha256 前缀 `019faa8b79c0f7e7`，645,244 字节，GBK 族无 BOM，CRLF ×7,875，段首「第N章」13 条 | 7,876 | 27 | **0.343%** |
+ * | 《冬天里的春天》| sha256 前缀 `8ea239457b33600a`，1,544,707 字节，UTF-8 带 BOM（`efbbbf`），CRLF ×7,775，段首「第N章」36 条 | 7,776 | 145 | **1.865%** |
+ *
+ * 两本新语料解码都是**零替换字符**。它们也是本仓库第一次走到 **CRLF 归一**（`real1` 是纯 LF）
+ * 与 **UTF-8 BOM 剥离**这两条路径的真实文件。
+ *
+ * ## 阈值 0.05 是**判断值，不是测量值**
+ *
+ * 实测只提供了 0.343% / 1.865% / 50.07% 这**三个点**，中间是一大片空白。5% 落在空白里，
+ * **不是**从任何一个观测值推出来的，也刻意**不**贴着 1.865% 或 50% 中的任何一个——
+ * 那正是本项目已经栽过两次的形状（`SPACING_TOLERANCE_PX` 的 0.6px、卷标记长度的 31/32，
+ * 见 `docs/engineering/verification-methodology.md` 里"把一个样本当成普适下界"）。
+ *
+ * 5% 的来历是两侧各推一次、取一个两边对数距离大致相当的圆整数：
+ *
+ * - **系统性那一侧的下界**：空行真是段分隔符时，占比约为 `1 / (N + 1)`，`N` 是段内平均硬换行
+ *   行数。占比要掉到 5% 以下，需要 `N >= 19`——平均 19 行才一段，不是一种真实排版。
+ *   （`real1` 的 `N` 约等于 1，占比 50%；夹了硬换行的书大致落在 10–25% 那一档。）
+ * - **偶发那一侧的上界**：空行只在章节间出现时，占比约为 `1 / 每章行数`。占比要涨到 5% 以上，
+ *   需要每章只有 20 行。实测三本的每章行数是 606（《白夜行》）、216（《冬天里的春天》）、
+ *   191（`real1`），也就是要一个 10 倍以上的异常短章才够。
+ *
+ * ## 代价（两个方向都有，都写出来）
+ *
+ * - **选高了**（比如 30%）会误伤"段间空行 + 段内硬换行"这种合法排版——它落在 10–25% 那一档，
+ *   会被判成逐行模式，于是**段内的每个硬换行都变成一个段落边界**。这打坏的是
+ *   Critical-2 已经验证过的那个格式，也就是 `real1`。
+ * - **选低了**（比如 1%）会把"章节极短、每行一段"的书误判成系统性空行，于是**每一章塌成
+ *   一个块**。这就是这次要修的那个方向的伤，只是程度轻一些（塌成"每章一块"而不是"全书 15 块"）。
+ *
+ * 两个方向都有钉子：`blank lines that are a systematic separator keep paragraph mode` 与
+ * `blank lines that are merely incidental fall back to per line mode`，**互为反向对照**——
+ * 谁把这个阈值往任一边挪到会翻转判定的位置，就有一边变红。变异对照记在那两条用例的 KDoc 里。
+ */
+private const val SYSTEMATIC_BLANK_LINE_RATIO = 0.05f
+
+/**
  * 纯文本解析器：文件 → 字符集探测 → 解码 → 分段 → 章节切分 → [ParsedBook]。
  *
  * @param maxFileSizeBytes 单本上限，超过即拒收，见 [MAX_FILE_SIZE_BYTES]。
@@ -159,12 +216,28 @@ class TxtParser(
     }
 
     /**
-     * 有空行时按空行分段；整篇没有空行时（很多中文 TXT 是这样）退化为按行分段。
+     * 按**空行占比**在两种分段模式之间选：空行是系统性分隔符时按空行分段，空行只是偶发出现
+     * （很多中文 TXT 每行就是一段、只在章节间留一个空行）时按行分段。判据与阈值见
+     * [SYSTEMATIC_BLANK_LINE_RATIO]，占比的算法见 [blankLineRatioOf]。
      *
-     * 判据是"空行模式切出的段数 > 1"，即**只要全篇存在哪怕一个空行**就走空行模式。
-     * 这在混排文本上会选错：整篇每行一段、但中间偶然夹了一个空行的 TXT，会被切成
-     * 两个巨型段落而不是逐行段落。真实 TXT 里两种风格通常不混用，故先接受这个取舍；
-     * 若要改进，应改成比较两种模式的段数/段长分布，而不是看有没有空行。
+     * ### ⚠️ 这里以前的判据是"空行模式切出的段数 > 1"，那是个真缺陷，已修
+     *
+     * 旧判据等价于"全篇只要存在哪怕**一个**空行就走空行模式"。它在"每行一段 + 只有章节间
+     * 有空行"这种主流中文 TXT 上选错，而且错得很厉害——实测两本真实小说（指纹见
+     * [SYSTEMATIC_BLANK_LINE_RATIO]）：
+     *
+     * | 语料 | 总行 | 空行 | 空行占比 | 旧判据（空行模式）| 新判据（逐行模式）|
+     * |---|---|---|---|---|---|
+     * | 《白夜行》 | 7,876 | 27 | 0.343% | **15 块**，最大一块 51,575 字 | 7,849 块 |
+     * | 《冬天里的春天》 | 7,776 | 145 | 1.865% | **74 块** | 7,631 块 |
+     *
+     * 后果**不是排版不好看**，是两条实际的伤：
+     *
+     * 1. `breakLines` 是**按整块测量**的（见 `docs/engineering/android-layout-and-reader-ui.md`，
+     *    与 `textIndent` 那次"14 页里 12 页溢出"是同一机理）。让 `TextMeasurer` 去量一个
+     *    5 万字的段落，在头显上很可能是可感卡顿甚至 ANR。
+     * 2. 章节粒度塌掉。《白夜行》只切出 13 章；而**万一标题一个都没匹配上**，
+     *    [ChapterSplitter] 的回退是 `ceil(块数 / 200)`——15 块 ⇒ **整本书一节**。
      *
      * ### ⚠️ "U+0000 不算空白字符"只在**这里用的这个 `trim()`** 下成立
      *
@@ -200,12 +273,36 @@ class TxtParser(
      */
     private fun splitParagraphs(text: String): List<String> {
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-        val byBlankLine = normalized.split(BLANK_LINE_SEPARATOR)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        if (byBlankLine.size > 1) return byBlankLine
+        val splitter =
+            if (blankLineRatioOf(normalized) >= SYSTEMATIC_BLANK_LINE_RATIO) {
+                normalized.split(BLANK_LINE_SEPARATOR)
+            } else {
+                normalized.split('\n')
+            }
+        return splitter.map { it.trim() }.filter { it.isNotEmpty() }
+    }
 
-        return normalized.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    /**
+     * 空行行数 ÷ 总行数。**"空行"的口径是 [REGEX_WHITESPACE_CHARS]**（与
+     * [BLANK_LINE_SEPARATOR] 同源，见那个集合的 KDoc：统计与切分必须用同一套口径，
+     * 否则会出现"统计说有系统性空行、切的时候一个都切不出来"）。
+     *
+     * ### 末尾的行终止符要先去掉，这一步是承重的
+     *
+     * `"甲\n乙\n"` 的 `split('\n')` 是 **4** 个元素，最后一个是空串——但那不是一个空行，
+     * 那是最后一行的**终止符**。几乎每个规范的文本文件都以换行结尾，把这个假空行计进去
+     * 会让占比按文件长度反比地虚高：`"甲\n乙\n"` 会算出 33%，直接被判成"空行是系统性分隔符"，
+     * 而它一个空行都没有。这不是理论顾虑——既有用例
+     * `treats every non blank line as a paragraph when there are no blank lines` 的夹具正是
+     * `"第一段\n第二段\n第三段\n"`，`trimEnd('\n')` 少一步它就会退化成 **1 个巨块**。
+     *
+     * `trimEnd('\n')` 会把末尾连续的多个换行一起去掉，也就是文件末尾真正的空行也不计。
+     * 这是可以接受的：它们不分隔任何两段正文，对"空行是不是分隔符"这个问题没有信息量。
+     */
+    private fun blankLineRatioOf(normalized: String): Float {
+        val lines = normalized.trimEnd('\n').split('\n')
+        val blank = lines.count { line -> line.all { it in REGEX_WHITESPACE_CHARS } }
+        return blank.toFloat() / lines.size
     }
 
     private fun File.readBytesUpTo(max: Int): ByteArray = inputStream().use { input ->

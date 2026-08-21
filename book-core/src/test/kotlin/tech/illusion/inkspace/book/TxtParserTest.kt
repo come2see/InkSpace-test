@@ -28,12 +28,26 @@ class TxtParserTest {
         assertEquals("第三段", book.blocks[2].text)
     }
 
+    /**
+     * ⚠️ **这条用例现在还兼管第二件事：`blankLineRatioOf` 里那个 `trimEnd('\n')`。**
+     *
+     * 夹具以换行结尾（规范文本文件都是），而 `split('\n')` 会为它产出一个末尾空串。那不是空行、
+     * 那是最后一行的终止符；把它计进空行占比，这份"一个空行都没有"的输入会算出 1/4 = 25%，
+     * 于是被判成"空行是系统性分隔符"、走空行模式——而它没有任何空行分隔符可切，**整篇塌成
+     * 1 个块**。变异对照：删掉 `trimEnd('\n')`，本条变红（`期望 3 块… 实际 1 块`）。
+     */
     @Test
     fun `treats every non blank line as a paragraph when there are no blank lines`() {
         // 很多中文 TXT 每行就是一段，没有空行分隔
         val file = writeTxt("b.txt", "第一段\n第二段\n第三段\n")
         val book = parser.parse(file)
-        assertEquals(3, book.blocks.size)
+        assertEquals(
+            "每行一段、一个空行都没有（末尾那个换行是行终止符，不是空行）⇒ 必须走逐行模式；" +
+                "期望 3 块，实际 ${book.blocks.size} 块" +
+                if (book.blocks.size == 1) "——整篇塌成了一个块，空行占比把末尾终止符当成空行了" else "",
+            3,
+            book.blocks.size,
+        )
     }
 
     @Test
@@ -502,6 +516,101 @@ class TxtParserTest {
         // 目录必须切出两章，且落在正确的块上。
         assertEquals(listOf(0, 1), book.chapters.map { it.startBlock })
         assertEquals(listOf("第一章 甲", "第二章 乙"), book.chapters.map { it.title })
+    }
+
+    // ---- 分段模式的选择（双向哨兵）---------------------------------------------
+
+    /**
+     * **反向对照的第一条：空行是系统性分隔符 ⇒ 必须走空行模式。**
+     *
+     * 形状取自 `real1`（已验证语料，指纹见 `TxtParser` 里 `SYSTEMATIC_BLANK_LINE_RATIO` 的 KDoc）：
+     * **段间空行 + 段内硬换行**。夹具的空行占比是 2/11 ≈ 18%，落在"硬换行 + 空行分段"那一档
+     * （大致 10–25%）——这一档**必须仍然走空行模式**。
+     *
+     * 断言的重点是第二句：**段内的单个 `\n` 不能被当成段落边界**。这是 [ChapterSplitter] 的
+     * Critical-2 赖以成立的前提（章节判定"取段落首行"就是为这种排版改的，见
+     * `docs/engineering/book-core-contracts.md`）；把它打坏，这个格式的每一行都会变成一段。
+     *
+     * **变异对照**：把 `SYSTEMATIC_BLANK_LINE_RATIO` 从 `0.05f` 改成 `0.19f`（刚好越过本夹具的
+     * 18.18%，但仍低于 `PlatformWhitespaceVectors` 那批向量的 20%，所以**只有本条**变红，
+     * 反向那条也不动）。失败消息原文：
+     *
+     * ```
+     * 空行是系统性分隔符（11 行里 2 个空行 ≈ 18%）时必须走空行模式，段内的单个 \n 不是段落边界；
+     * 实际切出 9 块（期望 3）——段内硬换行被误切成了段落，实际块流：[甲一, 甲二, 甲三, 乙一, ...]
+     * expected:<[甲一\n甲二\n甲三, ...]> but was:<[甲一, 甲二, 甲三, ...]>
+     * ```
+     */
+    @Test
+    fun `blank lines that are a systematic separator keep paragraph mode`() {
+        // 3 段，每段 3 行硬换行，段间一个空行 ⇒ 11 行 / 2 空行 ≈ 18.18%。
+        val file = writeTxt(
+            "hard-wrapped.txt",
+            "甲一\n甲二\n甲三\n\n乙一\n乙二\n乙三\n\n丙一\n丙二\n丙三",
+        )
+
+        val actual = parser.parse(file).blocks.map { it.text }
+
+        assertEquals(
+            "空行是系统性分隔符（11 行里 2 个空行 ≈ 18%）时必须走空行模式，" +
+                "段内的单个 \\n 不是段落边界；实际切出 ${actual.size} 块（期望 3）——" +
+                "段内硬换行被误切成了段落，实际块流：" +
+                actual.map { it.replace("\n", "\\n") },
+            listOf("甲一\n甲二\n甲三", "乙一\n乙二\n乙三", "丙一\n丙二\n丙三"),
+            actual,
+        )
+    }
+
+    /**
+     * **反向对照的第二条：空行只是偶发的 ⇒ 必须走逐行模式。**
+     *
+     * 形状取自《白夜行》与《冬天里的春天》（指纹同上）：**每行一段，只有章节间有一个空行**。
+     * 夹具是 2 章 × 30 行 + 1 个空行 = 61 行 / 1 空行 ≈ 1.64%，与那两本实测的
+     * 0.343% / 1.865% 同一档。
+     *
+     * 旧判据（"空行模式切出的段数 > 1"）在这里会走空行模式，于是**整本塌成 2 个巨块**——
+     * 那正是这次要修的缺陷：`breakLines` 按整块测量，巨块会在头显上变成可感卡顿甚至 ANR；
+     * 而 [ChapterSplitter] 的 `ceil(块数 / 200)` 回退在 2 块上会给出"整本书一节"。
+     *
+     * 三条断言各管一件事、**互不重叠**：块数（模式选对了没有）、块内不含 `\n`（塌没塌）、
+     * 章节起点（切章的输入没被这次改动搅坏）。
+     *
+     * **变异对照**：把 `SYSTEMATIC_BLANK_LINE_RATIO` 从 `0.05f` 改成 `0.01f`（低于本夹具的
+     * 1.64%），**只有本条**变红——正向那条夹具是 18%，不受影响。失败消息原文：
+     *
+     * ```
+     * 空行只是偶发分隔符（61 行里 1 个空行 ≈ 1.6%）时必须走逐行模式；实际整本塌成 2 个巨块，
+     * 最大一块 213 字 expected:<60> but was:<2>
+     * ```
+     */
+    @Test
+    fun `blank lines that are merely incidental fall back to per line mode`() {
+        val chapterOne = (listOf("第一章 甲") + (1..29).map { "正文甲第 $it 行。" }).joinToString("\n")
+        val chapterTwo = (listOf("第二章 乙") + (1..29).map { "正文乙第 $it 行。" }).joinToString("\n")
+        // 61 行 / 1 空行 ≈ 1.64%。
+        val file = writeTxt("per-line-book.txt", chapterOne + "\n\n" + chapterTwo)
+
+        val book = parser.parse(file)
+
+        assertEquals(
+            "空行只是偶发分隔符（61 行里 1 个空行 ≈ 1.6%）时必须走逐行模式；" +
+                "实际整本塌成 ${book.blocks.size} 个巨块，" +
+                "最大一块 ${book.blocks.maxOf { it.text.length }} 字",
+            60,
+            book.blocks.size,
+        )
+        assertEquals(
+            "逐行模式下任何块都不该跨行；跨行就说明这本书被按空行切了，" +
+                "整章塌进了一个块（breakLines 按整块测量，见 android-layout-and-reader-ui.md）",
+            emptyList<String>(),
+            book.blocks.map { it.text }.filter { it.contains('\n') },
+        )
+        // 切章的输入是分段的输出：块数变了，「段首」的含义与 ceil(块数/200) 回退都跟着变。
+        assertEquals(
+            "两章的标题各自成块，章节必须落在第 0 块与第 30 块",
+            listOf(0, 30),
+            book.chapters.map { it.startBlock },
+        )
     }
 
     /**

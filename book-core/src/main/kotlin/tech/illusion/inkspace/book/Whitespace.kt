@@ -106,3 +106,24 @@ internal val REGEX_WHITESPACE_CODE_POINTS: IntArray = intArrayOf(
  */
 internal val REGEX_WHITESPACE_CLASS: String =
     REGEX_WHITESPACE_CODE_POINTS.joinToString("") { it.toChar().toString() }
+
+/**
+ * 同一批码位的**集合**形态，供"这一行是不是空行"这类逐字符判断使用
+ * （[TxtParser] 的空行占比统计走的就是它）。
+ *
+ * ## 为什么要有第二种形态
+ *
+ * 判"一行是不是空行"用不着正则：`line.all { it in REGEX_WHITESPACE_CHARS }` 是纯集合成员
+ * 判断，**完全不经过正则引擎**，于是连"两个引擎对同一段字符类语法的理解是否一致"这个假设都
+ * 不需要——而那正是 [REGEX_WHITESPACE_CODE_POINTS] 的 KDoc 里要消除的那类假设。
+ *
+ * ## 它与 [REGEX_WHITESPACE_CLASS] **不会漂移**
+ *
+ * 两者都由 [REGEX_WHITESPACE_CODE_POINTS] 派生，改那一个数组两边同时变。这是承重的：
+ * [TxtParser] 用本集合数**空行占比**、再用 [REGEX_WHITESPACE_CLASS] 拼的正则去**切**，
+ * 两处口径若不一致，就会出现"统计说这本书有系统性空行、切的时候却一个都切不出来"这种
+ * 自相矛盾的状态。所以**不要**把其中一边换成 `Char.isWhitespace()`——那是
+ * `trim()` 的口径，故意比这个集合宽（收三个不换行空格），见 [TxtParser] 的 KDoc。
+ */
+internal val REGEX_WHITESPACE_CHARS: Set<Char> =
+    REGEX_WHITESPACE_CODE_POINTS.map { it.toChar() }.toSet()
