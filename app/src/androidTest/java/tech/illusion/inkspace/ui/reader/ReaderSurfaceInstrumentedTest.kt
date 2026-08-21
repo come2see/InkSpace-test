@@ -118,7 +118,12 @@ class ReaderSurfaceInstrumentedTest {
      * `densityPx` 是 state，所以同一次组合里可以切 density：切换后 `breaker` 重建
      * （`remember(measurer, density)`）、内边距的 px 值改变，于是可用区被重新报出。
      */
-    private fun composeSurface(probe: Probe, densityPx: () -> Float, pageIndex: Int = 0) {
+    private fun composeSurface(
+        probe: Probe,
+        densityPx: () -> Float,
+        pageIndex: Int = 0,
+        hintStore: ReaderHintStore = FakeHintStore(shown = true),
+    ) {
         rule.setContent {
             CompositionLocalProvider(LocalDensity provides Density(densityPx())) {
                 val measurer = rememberTextMeasurer()
@@ -156,6 +161,10 @@ class ReaderSurfaceInstrumentedTest {
                         .fillMaxSize()
                         .testTag(SURFACE_TAG),
                     onTextLayout = { probe.layout = it },
+                    // 默认注入"提示已经给过了"的假件。**不注入就等于让真机上的
+                    // SharedPreferences 决定测试结果**：全新安装时遮罩可见，第一次点击只会
+                    // 关遮罩、不翻页，于是 (E) 会红——而那是夹具问题，不是回归。
+                    hintStore = hintStore,
                 )
             }
         }
@@ -320,6 +329,91 @@ class ReaderSurfaceInstrumentedTest {
         rule.waitForIdle()
         assertEquals("中点不该触发上一页", 1, probe.prev)
         assertEquals("中点不该触发下一页", 1, probe.next)
+    }
+
+    // ── (F) 热区放宽到各 40% ────────────────────────────────────────────────────
+
+    /**
+     * 30% / 70% 两个落点在**旧的**各 25% 下都落在死带里，各 40% 下才分别翻页。
+     *
+     * ⚠️ **它验的是分派逻辑，不是真机空间输入链路。** `performTouchInput` 走的是 Compose 的
+     * 测试注入通道，与头显上"射线打到面板"完全是两码事——`docs/engineering/device-pipeline.md`
+     * §5 实测 `pico-cli shell input tap` 对空间容器**一个事件都送不到**。
+     * 所以本用例绿了只说明"落点 → 回调"这一段接对了；"手真的点得到"只能人工验。
+     */
+    @Test
+    fun theWidenedHotZonesReachThirtyPercentInFromEitherEdge() {
+        val probe = Probe()
+        composeSurface(probe, { 2.625f })
+
+        rule.onNodeWithTag(SURFACE_TAG).performTouchInput {
+            click(Offset(width * 0.30f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        assertEquals("左侧 30% 在各 40% 的热区下应翻上一页（各 25% 下是死带）", 1, probe.prev)
+
+        rule.onNodeWithTag(SURFACE_TAG).performTouchInput {
+            click(Offset(width * 0.70f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        assertEquals("右侧 70% 在各 40% 的热区下应翻下一页（各 25% 下是死带）", 1, probe.next)
+    }
+
+    // ── (G) 首次提示遮罩：点掉它的那一下不翻页 ──────────────────────────────────
+
+    /**
+     * ★ 遮罩可见时，点左热区**只关遮罩**，`onPrev` 一次都不该被调；关掉之后同一个落点才翻页。
+     *
+     * 与上面同一条免责声明：**它验的是分派逻辑，不是真机空间输入链路。**
+     * 遮罩的观感（透明度、文字位置、射线能不能穿透它打到父节点）**只能人工验**，
+     * 清单见 `PageSurface` 的 `TapHintOverlay` KDoc。
+     */
+    @Test
+    fun theTapThatDismissesTheFirstRunHintDoesNotTurnAPage() {
+        val probe = Probe()
+        val store = FakeHintStore(shown = false)
+        composeSurface(probe, { 2.625f }, hintStore = store)
+
+        rule.onNodeWithTag(SURFACE_TAG).performTouchInput {
+            click(Offset(width * 0.10f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        assertEquals("点掉遮罩的那一下绝不许翻页", 0, probe.prev)
+        assertEquals("点掉遮罩的那一下绝不许翻页", 0, probe.next)
+        assertTrue("遮罩被点掉时必须把那一位落盘，否则下次进来又出现一次", store.marked)
+
+        // 遮罩已经没了，同一个落点这次应该翻页。
+        rule.onNodeWithTag(SURFACE_TAG).performTouchInput {
+            click(Offset(width * 0.10f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        assertEquals("遮罩关掉之后同一个落点应正常翻上一页", 1, probe.prev)
+    }
+
+    /** 已经看过提示的读者，第一下就正常翻页——不该被遮罩白挡一次。 */
+    @Test
+    fun aReaderWhoAlreadySawTheHintTurnsAPageOnTheFirstTap() {
+        val probe = Probe()
+        composeSurface(probe, { 2.625f }, hintStore = FakeHintStore(shown = true))
+
+        rule.onNodeWithTag(SURFACE_TAG).performTouchInput {
+            click(Offset(width * 0.90f, height * 0.5f))
+        }
+        rule.waitForIdle()
+        assertEquals("看过提示的人第一下就该翻页", 1, probe.next)
+    }
+
+    /** [ReaderHintStore] 的假件。真实的 `SharedPreferences` 版本不进测试。 */
+    private class FakeHintStore(private var shown: Boolean) : ReaderHintStore {
+        var marked = false
+            private set
+
+        override fun tapHintShown(): Boolean = shown
+
+        override fun markTapHintShown() {
+            marked = true
+            shown = true
+        }
     }
 
     /**

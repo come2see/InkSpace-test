@@ -192,7 +192,22 @@ fun ReaderScreen(
 }
 
 /**
- * 底部 chrome：章节名 + 页码 + 全书百分比。底色与正文区**同一个** `LocalInkPaper.background`。
+ * 底部 chrome：章节名 + 全书百分比。底色与正文区**同一个** `LocalInkPaper.background`。
+ *
+ * ### ⚠️ 页码已删除，这是用户的明确裁决
+ *
+ * 原本是 `第 1 节 · 1/3 · 0%`。用户在真机上打开一本 34.7 万字、14 章的小说，底栏就是这一行，
+ * 他的结论是**"一本书为什么只有三页"**。
+ *
+ * 因为页码是**按章**计的（`pageInChapter/pagesInChapter`），而"第 1 节"是前言哨兵章、
+ * 只有 10 块 637 字 —— 真的就 3 页。全书信息只有那个 `0%`，没人会从"0%"推断出后面还有 13 章。
+ * 用户的裁决是"下面的数字改成全书的百分比，不需要具体页数了"。
+ *
+ * **`ReaderState.pageInChapter` / `pagesInChapter` 两个字段保留**：它们是模型状态、有既有
+ * `ReaderViewModelTest` 用例在用，只是 chrome 不再显示。删字段会连带打红一批与本次改动
+ * 无关的用例。
+ *
+ * 百分比的字面（**一位小数**，以及为什么必须有小数位）见 [formatBookPercent] 的 KDoc。
  *
  * ### ⚠️ 这里早先写着"chrome **用**磨砂材质"，那条设计决定已被真机反馈推翻
  *
@@ -232,8 +247,7 @@ private fun ReaderChrome(state: ReaderState, modifier: Modifier = Modifier) {
             style = PicoTheme.typography.bodyMedium,
         )
         Text(
-            text = "${state.pageInChapter}/${state.pagesInChapter} · " +
-                "${(state.percent * 100).toInt()}%",
+            text = formatBookPercent(state.percent),
             color = paper.ink.copy(alpha = 0.62f),
             style = PicoTheme.typography.bodyMedium,
         )
