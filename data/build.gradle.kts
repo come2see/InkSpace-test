@@ -18,6 +18,19 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     kotlinOptions { jvmTarget = "11" }
+
+    // MigrationTestHelper 从 **androidTest 的 assets** 里读导出的 schema JSON。
+    // 不加这一条，helper 只会报 "Cannot find the schema file in the assets folder"。
+    sourceSets {
+        getByName("androidTest") { assets.srcDirs(files("$projectDir/schemas")) }
+    }
+}
+
+// ⚠️ `exportSchema = true` 而**不配** `room.schemaLocation` 会让 KSP 持续报
+// `Schema export directory was not provided to the annotation processor so we cannot
+// export the schema.`（persistence-and-build.md §1.8 记过这条）。两者必须成对出现。
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
@@ -37,4 +50,6 @@ dependencies {
     androidTestImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.test.runner)
+    // MigrationTestHelper（v1→v2 迁移用例）。只在 androidTest 上 —— 迁移只能在真实 SQLite 上测。
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
 }
