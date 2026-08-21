@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InkSpace 隐私政策</title>
+<style>
+  :root {
+    --bg: #faf9f7;
+    --panel: #ffffff;
+    --ink: #1f1d1a;
+    --ink-soft: #55504a;
+    --rule: #e3ded6;
+    --accent: #6b5b45;
+    --note-bg: #f3efe8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161513;
+      --panel: #1e1d1a;
+      --ink: #e8e4dd;
+      --ink-soft: #a8a29a;
+      --rule: #322f2a;
+      --accent: #c4ab84;
+      --note-bg: #232120;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.85 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 56px 24px 96px; }
+  header { border-bottom: 1px solid var(--rule); padding-bottom: 28px; margin-bottom: 40px; }
+  h1 { font-size: 1.9rem; margin: 0 0 6px; letter-spacing: .01em; }
+  .sub { color: var(--ink-soft); font-size: .92rem; margin: 0; }
+  .dates { color: var(--ink-soft); font-size: .88rem; margin: 18px 0 0; }
+  .dates strong { color: var(--ink); font-weight: 600; }
+  h2 {
+    font-size: 1.18rem; margin: 44px 0 14px; padding-top: 22px;
+    border-top: 1px solid var(--rule); letter-spacing: .01em;
+  }
+  h3 { font-size: 1rem; margin: 28px 0 10px; color: var(--accent); }
+  p { margin: 0 0 14px; }
+  ul { margin: 0 0 16px; padding-left: 1.3em; }
+  li { margin-bottom: 8px; }
+  strong { font-weight: 600; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: .87em; background: var(--note-bg);
+    padding: .12em .4em; border-radius: 3px; word-break: break-all;
+  }
+  a { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule); }
+  a:hover { border-bottom-color: var(--accent); }
+  .note {
+    background: var(--note-bg); border-left: 3px solid var(--accent);
+    padding: 16px 18px; margin: 18px 0; border-radius: 0 4px 4px 0;
+  }
+  .note p:last-child { margin-bottom: 0; }
+  footer {
+    margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--rule);
+    color: var(--ink-soft); font-size: .88rem;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>隐私政策</h1>
+  <p class="sub">InkSpace —— 运行在 PICO OS 6 上的空间电子书阅读器</p>
+  <p class="dates"><strong>生效日期</strong>：2026 年 8 月 21 日 · <strong>最近更新</strong>：2026 年 8 月 21 日</p>
+</header>
+
+<h2>一、我们不收集您的个人信息</h2>
+<p><strong>本应用在您使用过程中，不会收集、存储、使用、共享或对外提供任何形式的个人信息或设备数据。</strong></p>
+<p>具体而言，本应用<strong>不会</strong>：</p>
+<ul>
+  <li>要求您注册账号、登录，或提供姓名、手机号、邮箱等任何身份信息；</li>
+  <li>收集设备标识符（IMEI、Android ID、广告 ID 等）、位置信息、通讯录、通话记录、短信、相册或麦克风数据；</li>
+  <li>内置任何第三方统计、分析、广告或崩溃上报 SDK；</li>
+  <li>记录或上传您读了哪些书、读到哪一页、划了哪些线。</li>
+</ul>
+<p>您导入的书籍文件、阅读进度、以及应用内的一切设置，<strong>全部只保存在您自己的设备上</strong>。</p>
+
+<h2>二、离线运行与网络说明</h2>
+<p><strong>本应用未申请任何网络权限</strong>——<code>AndroidManifest.xml</code> 中不含 <code>android.permission.INTERNET</code>，也不含任何其他网络相关声明。因此本应用在技术上<strong>无法发起网络请求</strong>，也<strong>无法将任何数据传出您的设备</strong>。</p>
+<div class="note">
+  <p>这不是一项承诺，而是一项<strong>可被您自行验证的技术事实</strong>：本项目完整源代码以 MIT 协议开源，您可以检查清单文件中声明的权限，也可以搜索代码库中是否存在任何网络调用。</p>
+</div>
+
+<h2>三、设备权限说明</h2>
+<p>本应用目前<strong>仅申请一项权限</strong>：</p>
+
+<h3>所有文件访问权限（<code>MANAGE_EXTERNAL_STORAGE</code>）</h3>
+<p><strong>为什么需要它。</strong> 本应用需要让您从设备存储中挑选电子书文件（例如放在“下载”目录下的 <code>.txt</code>）并导入到书库。Android 的分区存储机制下，若不获得该权限，应用无法列出或读取这些由您自己放入设备的文件。</p>
+<div class="note">
+  <p><strong>我们必须坦白告知：这是 Android 上授权范围较广的权限之一。</strong> 因此请您了解本应用实际如何使用它：</p>
+</div>
+<ul>
+  <li><strong>只在您主动操作时读取。</strong> 仅当您打开文件选择器浏览目录、或确认导入某个文件时，本应用才会读取存储内容。</li>
+  <li><strong>不做后台扫描。</strong> 本应用不会在后台遍历您的存储、不建立媒体索引、不统计您有哪些文件。</li>
+  <li><strong>只读，不改。</strong> 导入时本应用会把您选中的文件<strong>复制</strong>一份到应用私有目录，<strong>不会修改、移动或删除原文件</strong>。</li>
+  <li><strong>不可能外传。</strong> 如第二节所述，本应用没有网络权限，读到的任何内容在技术上都无法离开您的设备。</li>
+</ul>
+<p><strong>您可以随时收回它。</strong> 在系统设置中撤销该权限后，本应用将无法再导入新的书籍，但<strong>已经导入书库的书籍仍可正常阅读</strong>——它们的副本位于应用私有目录，不依赖该权限。</p>
+<p><strong>卸载即清除。</strong> 应用私有目录中的书籍副本与阅读进度数据库，会随应用卸载一并删除。</p>
+
+<h2>四、未成年人保护</h2>
+<p>本应用不收集任何个人信息，因此也不会收集未成年人的个人信息。若您是未成年人的监护人，对孩子使用本应用有任何疑问，欢迎通过第六节的方式联系我们。</p>
+
+<h2>五、政策的变更</h2>
+<p>当本应用的功能发生可能影响本政策内容的变化时，我们会更新本政策并修改上方的“最近更新”日期。</p>
+<div class="note">
+  <p><strong>一项已知的未来变更</strong>：本项目的开发计划中包含“局域网导入（SMB）”功能。该功能一旦实现，本应用将需要申请网络权限以访问您<strong>自己指定的</strong>局域网设备。在那之前，本政策第二节完整有效；届时我们会在功能上线的同一个版本中更新本政策，说明该权限的用途与边界。</p>
+</div>
+
+<h2>六、联系我们</h2>
+<p>本项目开源，任何关于隐私的疑问、质疑或纠错，都欢迎通过以下方式提出：</p>
+<ul>
+  <li>提交 Issue：<a href="https://github.com/illusion-openlab/InkSpace/issues">github.com/illusion-openlab/InkSpace/issues</a></li>
+  <li>查阅源代码以自行核实本政策的任何陈述：<a href="https://github.com/illusion-openlab/InkSpace">github.com/illusion-openlab/InkSpace</a></li>
+</ul>
+
+<footer>
+  深圳市科斯莫西科技有限公司 (Shenzhen Kosmosi Technology Co., Ltd.)<br>
+  本页面的 Markdown 源文件：<a href="https://github.com/illusion-openlab/InkSpace/blob/main/PRIVACY_POLICY_zh.md">PRIVACY_POLICY_zh.md</a>
+</footer>
+
+</div>
+</body>
+</html>
