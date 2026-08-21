@@ -10,6 +10,22 @@ testRunner = "1.7.0"
 annotation = "1.7.0"
 appcompat = "1.6.1"
 ksp = "2.1.20-1.0.32"
+# ⚠️ 禁止升到 2.11+。理由不是偏好，是一条会打掉 KSP1 前提的传递依赖：
+# `work-runtime` 自己用 Room 存它的 `androidx.work.workdb`，所以它的 POM 里带一条
+# `androidx.room`。Gradle 的默认冲突解决是取高版本 ⇒ 选错 WorkManager 版本会把 Room 顶上去。
+# 而本项目选 KSP `2.1.20-1.0.32`（KSP1 系列）的唯一目的就是保住 Room 2.6.1
+# （见 docs/engineering/persistence-and-build.md §5.1）。
+#
+# POM 声明值（读 https://dl.google.com/dl/android/maven2/androidx/work/work-runtime/<v>/…pom）：
+#   2.9.1  → room-ktx:2.5.0      低于 2.6.1 ⇒ 取 2.6.1，无漂移（但白低一档）
+#   2.10.5 → room-ktx:2.6.1      恰好相等 ⇒ 零漂移              ← 本项目所钉
+#   2.11.2 → room-runtime:2.7.0  高于 2.6.1 ⇒ 把 Room 顶到 2.7.0，KSP1 前提被打掉
+#
+# 上面是声明值。解析结果由 Task 1 实测双向对照（docs/engineering/m2-preflight.md §2/§3）：
+# 2.10.5 下 `:app:dependencies` 里 room 全部落在 2.6.1；改成 2.11.2 后 room-runtime/room-ktx
+# 立刻变成 2.7.0 —— 「取高版本」这条机制是实跑咬人的，不是推理出来的。
+# 升级 WorkManager 前先读它 POM 里的 `androidx.room` 那一条。
+workManager = "2.10.5"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -29,6 +45,9 @@ androidx-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 androidx-annotation = { group = "androidx.annotation", name = "annotation", version.ref = "annotation" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+# KTX 变体：为了 `CoroutineWorker`（`ImportWorker` 是 suspend 的薄壳）。版本禁令见 [versions] 处。
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workManager" }
+androidx-work-testing = { group = "androidx.work", name = "work-testing", version.ref = "workManager" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

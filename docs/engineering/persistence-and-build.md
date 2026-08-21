@@ -1093,6 +1093,19 @@ android(:data): 5 tests, 0 failed
 - [ ] 加了列/改了类型 ⇒ 必须动 `version` 与迁移（当前 `version = 1`、`exportSchema = false`）
 - [ ] 新增 DAO 查询 ⇒ instrumented 层加一条（`@Entity` 映射与 SQL 只在真实 SQLite 暴露）
 
+**改 WorkManager 版本时（M2 引入，2026-08-21）**
+- [ ] **禁止 2.11+。** `work-runtime` 自己用 Room 存 `androidx.work.workdb`，所以它的 POM
+      带一条 `androidx.room`；Gradle 默认取高版本 ⇒ 选错版本会把 Room 顶上去，而本项目选
+      KSP1（`2.1.20-1.0.32`）的唯一目的就是**保住 Room 2.6.1**（§5.1）
+- [ ] 升级前**先读它 POM 里的 `androidx.room` 那一条**（POM 声明值见 `libs.versions.toml`
+      的 `[versions]` 注释：2.9.1→2.5.0 · **2.10.5→2.6.1（零漂移，本项目所钉）** · 2.11.2→**2.7.0**）
+- [ ] 跑 `:app:dependencies` 比对**解析结果**，确认 room 仍全部落在 2.6.1 ——
+      POM 是**声明值**，不是解析结果，这一步是把"论证"升级成"事实"的唯一途径
+- [ ] **不要加 `-q`**（它会吞掉 `dependencies` 任务的输出，§4.2 同族陷阱）
+- [ ] 双向对照：把会坏的那一格也跑一次（2.11.2 实测确实把 room 顶到 2.7.0）。
+      只验"选对的版本没事"是单向验证，本项目在 `-Xjdk-release=11` 的探针上栽过（§4.2）
+- [ ] 实测记录见 `m2-preflight.md` §2/§3
+
 **跑变异实验时**
 - [ ] 在**被变异模块自己的**测试任务上观测（`:data:test`，不是 `:app:test`）
 - [ ] 加 `--rerun-tasks`；不要用 `-x` 排除 `bundleLib*ToJar*` 任务

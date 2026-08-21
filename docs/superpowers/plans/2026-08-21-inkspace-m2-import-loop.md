@@ -1719,6 +1719,7 @@ pico-cli shell -d emulator-5554 "am instrument -w -r \
 | A5 | 10 本的总导入耗时 | 记一个数（无阈值，作为 M7 性能基线） |
 | A6 | 文件名排序在设备上的结果 | 与 Task 6 的 JVM 期望**逐条相同** |
 | A7 | 单独推 `oversize.txt`（34,603,008 B）并导入一次 | `BookTooLargeException`；**耗时应在毫秒级**（若是秒级，说明体积守卫之前做了哈希或复制 ⇒ H-4/Task 4 的顺序被改回去了。M1 实测同类路径是 **1 ms**） |
+| A8 | ★ **stat 系 API 在未授权时到底说什么**：对 `/sdcard/Download` 下的**一个文件**与**一个目录**各测 `isFile()` / `length()` / `canRead()` / 真实读取，**授权前后各一遍**（共 16 格） | 逐格记下实测值，**不预设期望**。⚠️ 这一格是 `FileSource` KDoc 里那张 P3 表的复核：表里写的是「未授权时 `exists()` 与 `canRead()` **都返回 `true`**」，而复审提出 `canRead()` 对**文件**返回的是 `false`、返回 `true` 的是**目录**。Task 4 在 JVM 上用 POSIX 权限位测到的是「文件 `canRead()` = `false`、`isFile()` = `true`、`length()` = 真实值」（机制不同，不能当作反驳）。 **在这 16 格出来之前，`BookRejection.of` 的 `!isFile` / `length() == 0L` 两支在「没权限」输入上给的答案是否为真无法确定**；若 `isFile()` 说谎，「没权限」会被说成「格式不支持」或「0 字节」——原因是错的，不只是不够具体。哨兵侧已由 Task 4 的 `anUnreadableFileIsRejectedWithAClassifiedReasonNotARawIoError` 与 `aTrulyUnreadableFileIsAlsoRejectedBeforeSniffEverGetsToThrow` 保证**不论结论如何，`probeReadable` 都前置于 `BookRejection.of`**，所以结论落地时只需改那两条的绝对期望值，`BookImporter` 的生产代码不用动 |
 
 ⚠️ **A2 是"验证工具自己撒谎"的一道防线**：如果 `bookId` 与语料表不符，
 可能是导入算的是**副本**的哈希而副本被改动过（例如复制时做了行尾转换）。

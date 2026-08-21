@@ -2,6 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- M2 导入源：用户要能从整机任意目录挑书（"导入容易"是原始需求）。Scoped Storage 下
+         /sdcard/Download 里的 .epub/.txt 不属于 READ_MEDIA_* 覆盖的媒体类型，所以只有
+         MANAGE_EXTERNAL_STORAGE 能读到。上架时需填用途说明（spec §6，待办）。
+         PICO OS 6 上的可达性由 Task 1 的 P1 实测（docs/engineering/m2-preflight.md §5）。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
         <application
         android:name=".platform.SpatialApplication"
         android:dataExtractionRules="@xml/data_extraction_rules"

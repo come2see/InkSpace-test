@@ -13,6 +13,7 @@ import tech.illusion.inkspace.book.BookParser
 import tech.illusion.inkspace.book.ParsedBook
 import tech.illusion.inkspace.book.UnsupportedBookFormatException
 import tech.illusion.inkspace.data.ProgressRepository
+import tech.illusion.inkspace.import.BookRejection
 import tech.illusion.inkspace.ui.reader.ReaderViewModel
 import java.io.File
 import java.io.IOException
@@ -109,7 +110,11 @@ data class AppState(
  * `Boolean` 分不出它们。所以拒收之后还要过一次 [whyItCannotBeOpened]，分出
  * [BookFileMissingException] / [EmptyBookFileException] / [UnsupportedBookFormatException]
  * 三类——否则"这本书刚被删掉"会被报成"它看起来不是纯文本文件"，那正是 spec 第 5 章要禁止的。
- * 完整论证（含"为什么分类在 `sniff` 之后"）见 [open] 与 [whyItCannotBeOpened]。
+ * ⚠️ 那次分类的**判据本体已不在本文件**：它是 [tech.illusion.inkspace.import.BookRejection] 的
+ * `of`，因为 M2 的导入通道要在导入侧做同样的分类，两边各写一份就会各自漂移。
+ * [whyItCannotBeOpened] 只是转发。完整论证（含"为什么分类在 `sniff` 之后"、残余耦合、
+ * spec 第 5 章那五类与本组异常类的对应关系）见 [open] 与
+ * [tech.illusion.inkspace.import.BookRejection]。
  *
  * 还有**第四类**在 `sniff` 放行之后才判得出来：`parse` 解完一个块都没有（只含空白字符的文件），
  * 报 [BlankBookFileException]。见 [open] 的 KDoc"第三个问题：解得开 ≠ 读得到字"。
@@ -221,12 +226,26 @@ class AppNavigator(
      * 32MiB 守卫是唯一会拒收大文件的地方。反过来（本方法早先就是反的）意味着一个 33MiB 的文件
      * 要白算一次全量哈希才报"文件太大"，用户看到可见延迟。这是性能而非正确性，但顺序是免费的。
      * 哨兵：`anOversizedFileIsRejectedWithoutHashingIt`。
+     *
+     * ### ★ [displayTitle]：为什么打开一个文件还要额外告诉它"这本书叫什么"
+     *
+     * Task 4 实测出的缺口：导入的副本按**内容哈希**定名（`<bookId>.txt`），而本方法原先
+     * 两处都取 `file.nameWithoutExtension` ⇒ 用户看到"正在打开《3a5f…》…"与
+     * "无法打开《3a5f…64 位十六进制…》：…"。文件名在这条路径上**不再是**人认得的名字，
+     * 所以显示名必须由调用方给。`:app` 的书库页给的是
+     * [tech.illusion.inkspace.data.BookEntity.title]（`parseMeta` 在**源文件**上取的那个）。
+     *
+     * ⚠️ 默认值 `file.nameWithoutExtension` **不是**那个已被删掉的
+     * `BookRepository.titleOrder` 默认值那种陷阱：对"文件名就是用户起的名字"的调用方
+     * （`DevShelfScreen` 列的是 `adb push` 上去的源文件）它是**正确**取值，不是"某个凑数的值"。
+     * 陷阱只发生在哈希命名的副本上，而那种副本**只从书库页来**，那里显式传 `title`。
+     * 哨兵：`theDisplayTitleComesFromTheCallerSoAHashNamedCopyDoesNotLeakHex`。
      */
-    suspend fun open(file: File) = gate.withLock {
+    suspend fun open(file: File, displayTitle: String = file.nameWithoutExtension) = gate.withLock {
         // ① 前向护栏：换书前 await 一次 flush。当前 UI 走不到，M2 会让它变成主路径。见类 KDoc。
         _state.value.reader?.let { flushBestEffort(it.vm) }
 
-        _state.value = AppState(opening = file.nameWithoutExtension)
+        _state.value = AppState(opening = displayTitle)
 
         // ② 解析隔离。runCatching 里全是非 suspend 调用，所以它不会吞掉 CancellationException。
         //    四件事的顺序见本方法 KDoc，别重排：sniff（判能不能开，只读 4096 字节）→
@@ -243,7 +262,7 @@ class AppNavigator(
 
         _state.value = loaded.fold(
             onSuccess = { (id, book) -> AppState(reader = OpenBook(id, book, readerFactory(book, id))) },
-            onFailure = { cause -> AppState(error = openFailureMessage(file, cause)) },
+            onFailure = { cause -> AppState(error = openFailureMessage(displayTitle, cause)) },
         )
     }
 
@@ -272,25 +291,26 @@ class AppNavigator(
      *
      * ### 每个分支都是关于这个文件的**独立为真**的事实，不是对 `sniff` 判据的镜像
      *
-     * 这是本函数与"前置闸"写法的关键差别。`!file.isFile` 与 `length() == 0L` 在这里被**重新求值**，
-     * 成立才用；所以即使 `sniff` 的判据将来改了，本函数也**说不出假话**——最坏的退化是某个新的
-     * "非内容"拒收原因落到 `else` 分支上，被说成"内容不像文字"，也就是**不够具体**，而不是**说错**。
+     * 这是本条路径与"前置闸"写法的关键差别。`!file.isFile` 与 `length() == 0L` 在
+     * [BookRejection.of] 里被**重新求值**，成立才用；所以即使 `sniff` 的判据将来改了，
+     * 那两个正分支也**说不出假话**——最坏的退化是某个新的"非内容"拒收原因落到 `else` 分支上，
+     * 被说成"内容不像文字"，也就是**不够具体**，而不是**说错**。
      *
-     * ### 残余耦合（明知，本轮不修）
+     * ### ⚠️ 判定本身已经搬走了：本函数只是转发
      *
-     * `else` 分支等价于断言"`sniff` 剩下的那个 `false` 只可能是内容不像文本"。这**建立在约定上，
-     * 编译期或构造上排除不了**：要排除只能把 `sniff` 改成三态返回，那要动 `book-core` 的公开契约，
-     * 收益不抵成本。退而由哨兵
-     * `the sniff gate cannot tell these three apart - hence open classifies first` 把这个重复钉成
-     * 可执行文档——它断言这三种输入 `sniff` 全都返回 `false`，也就是"它自己分不出来，所以这里必须分"。
-     * **谁将来给 `sniff` 加第四个"非内容"的拒收原因（不可读、权限不足……），请同时在那条用例里补
-     * 一行、在本函数里补一个分支。**
+     * 判据的**单一来源**是 [BookRejection.of]，因为 M2 的导入通道要在导入侧做**同样的**分类，
+     * 两边各写一份就是 `de389cd` 那个 bug 的第二次发生（`book-core-contracts.md` §5.1：
+     * 「两处判据会各自漂移」）。本函数保留成 `private` 转发，是为了不扩大 [AppNavigator] 的
+     * 表面积——把它提成 `internal` 只为了可测会多暴露一个成员，而 [BookRejection.of] 本身
+     * 就是公开可测的。
+     *
+     * 残余耦合（`else` 分支等价于断言"`sniff` 剩下的那个 `false` 只可能是内容不像文本"）、
+     * 它为什么排除不了、以及"谁给 `sniff` 加第四个拒收原因该改哪几处"——全部跟着判定搬到了
+     * [BookRejection] 的 KDoc。**别在这里重写一份**，那正是 §4「改了 A，B 里的论证静默过期」
+     * 的形状。钉住那条耦合的哨兵仍在本文件的测试里：
+     * `the sniff gate cannot tell these three apart - hence open classifies first`。
      */
-    private fun whyItCannotBeOpened(file: File): IOException = when {
-        !file.isFile -> BookFileMissingException(file.name)
-        file.length() == 0L -> EmptyBookFileException(file.name)
-        else -> UnsupportedBookFormatException(file.name)
-    }
+    private fun whyItCannotBeOpened(file: File): IOException = BookRejection.of(file)
 
     /**
      * flush 一次，吞掉数据库故障。
@@ -386,9 +406,17 @@ class BlankBookFileException(
  * `FileNotFoundException` 如今只能从 `isFile` 通过之后、`readBytes()` / `contentHash()` 的
  * `inputStream()` 执行之前那个 TOCTOU 窗口里漏出来（或者权限问题），也就是**理论可达、
  * 实践上罕见**。上面换成了三个**当前真实可达**的例子。
+ *
+ * ### ⚠️ 第一个参数是**书名**，不再是 `File`（Task 12 改）
+ *
+ * 原签名是 `(file: File, cause: Throwable)`，书名取 `file.nameWithoutExtension`。
+ * 那在导入通道落地之后就是错的：副本按内容哈希定名，《书名》位置漏出一串十六进制
+ * （Task 4 用一条断言钉住了当时的现状，并注明"修法在展示层"）。
+ * **把 `File` 换成 `String` 是承重的**：留着 `File` 参数，就一定会有人再从它身上取名字。
+ * 现在这个函数**拿不到文件**，所以它无从取错。
  */
-internal fun openFailureMessage(file: File, cause: Throwable): String =
-    "无法打开《${file.nameWithoutExtension}》：" + (cause.message ?: cause::class.java.simpleName)
+internal fun openFailureMessage(displayTitle: String, cause: Throwable): String =
+    "无法打开《$displayTitle》：" + (cause.message ?: cause::class.java.simpleName)
 
 /**
  * 文件内容的 SHA-256，小写十六进制。用作 `bookId`。
