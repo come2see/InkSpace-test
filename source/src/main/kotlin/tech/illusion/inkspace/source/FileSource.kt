@@ -67,6 +67,26 @@ interface FileSource {
      *
      * 返回字节数而不是 `Unit`，是为了让调用方能拿到一个可断言的绝对值
      * （`verification-methodology.md` §2 第 7 条：只钉"两边相等"的断言对"两边同向一起错"零鉴别力）。
+     *
+     * ### ★ M6 墓碑：本方法在导入流水线里的**位置**是一次裁决，不是随便定的
+     *
+     * spec §6 的流水线是「复制 → sniff → parseMeta」，也就是**先复制、后判断**。
+     * M2 的 `BookImporter` 有意改成「sniff → parseMeta（含 32MiB 守卫）→ **本方法** →
+     * contentHash」，即**先判断、后复制**。理由是 spec 那个顺序会让一个 33 MiB 的超限文件
+     * 先落一份完整副本再报错，而 `BookParser.parseMeta` 那道守卫的存在意义正是"导入阶段就该
+     * 失败"（`book-core-contracts.md` §5.2 第 3 条）。
+     *
+     * **这个改动的隐含前提是"源可以直接寻址"** —— [LocalFileSource] 读的是 `java.io.File`，
+     * 所以 `sniff` / `parseMeta` 能在**源文件**上跑。spec 那个顺序的前提相反：SAF `content://`
+     * 与 SMB 的源"不可寻址、必须先落地"。
+     *
+     * ⚠️ **M6 加 `SmbFileSource` 时这个顺序必须重新裁决**：SMB 上"只读前 4096 字节"是一次
+     * 独立的网络往返，可能反而不如整体下载一次划算。那时正确的做法是让导入器**按数据源分流**
+     * （可寻址的先判断、不可寻址的先落地再判断），而不是把两边都改成同一个顺序。
+     *
+     * 类型上已经拦了一道：`sniff` / `parseMeta` 需要一个 `java.io.File`，而这个能力只由
+     * [LocalFileSource.localFile] 提供、**不在本接口上**，所以 `SmbFileSource` 无法悄悄沿用
+     * 现在这个顺序——它会在编译期撞上这条缺口。
      */
     suspend fun copyTo(path: SourcePath, dest: File): Long
 

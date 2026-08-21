@@ -124,6 +124,30 @@ class LocalFileSource(
         }
 
     /**
+     * ★ 这个源**可以直接寻址**：把 [path] 映射成本地 `File`。
+     *
+     * ### 为什么它在 [LocalFileSource] 上而**不在** [FileSource] 上
+     *
+     * `BookParser.sniff` 与 `BookParser.parseMeta` 的签名都要 `java.io.File`，而 M2 的
+     * `BookImporter` 有意把它们排在 [copyTo] **之前**（先判断、后复制，理由见 [copyTo] 的
+     * KDoc "M6 墓碑"段）。那个顺序成立的**唯一**前提就是本方法存在。
+     *
+     * 把它放在契约上会让 M6 的 `SmbFileSource` 被迫实现一个它做不到的方法（SMB 的路径没有
+     * `File` 能表达，见 [SourcePath] 的 KDoc），于是只能返回一个假的 `File` 或抛异常——
+     * 前者会让 `sniff` 去读一个不存在的本地路径，后者把编译期的缺口推成运行期的崩溃。
+     * 留在具体类上，M6 就必须在**编译期**面对"这个顺序在 SMB 上还成立吗"，那正是我们
+     * 希望那时被追问的问题。
+     *
+     * 穿越防护已经在 [SourcePath] 的 `init` 里做完（`..` / 分隔符 / NUL 都进不来），
+     * 所以本方法不做额外校验；未注册的 `rootId` 抛 `IllegalArgumentException`
+     * （`BookImporter.importOne` 的兜底会把它记成一条失败，不会让整批崩掉）。
+     *
+     * ⚠️ 返回的 `File` **不代表文件存在、更不代表读得动**。可读性只能由 [probeReadable] 判定，
+     * 见 [FileSource] KDoc 的 P3 段。
+     */
+    fun localFile(path: SourcePath): File = resolve(path)
+
+    /**
      * [SourcePath] → [File]。穿越防护已经在 [SourcePath] 的 `init` 里做完了
      * （`..` / 分隔符 / NUL 都进不来），这里只需要认识 `rootId`。
      */
