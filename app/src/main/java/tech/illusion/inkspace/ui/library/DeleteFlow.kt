@@ -105,13 +105,14 @@ object DeleteText {
     const val CANCEL = "取消"
 
     /**
-     * ★ spec §3.5 逐字要求的那一句：「删除确认文案需说明「卸载应用会一并清除书库」」。
+     * ★ 书籍那一支的核心承诺：**不动用户的原文件**。
      *
-     * 单独成一个常量，是为了让"这句话在不在"成为一条**可执行断言**（计划 D6：
-     * "这是把 spec 的一句文案要求变成可执行断言的最便宜办法 —— 否则它只是散文"）。
-     * 由 `theBookDeletionMessageCarriesTheUninstallWarning` 钉住。
+     * 这一句与 [SOURCE_UNTOUCHED] 说的是同一件事，但**两支各有一个常量**：书籍那一支删的是
+     * 副本（"原文件不会被动"是在"副本会删"的对比里成立的），失败那一支根本没有副本可删。
+     * 合成一个常量会让两支的语义被迫对齐，而它们本来不该对齐。
+     * 由 `theBookDeletionMessagePromisesNotToTouchTheUsersOwnFile` 钉住。
      */
-    const val UNINSTALL_WARNING = "卸载应用会一并清除书库。"
+    const val ORIGINAL_UNTOUCHED = "你设备上的原文件不会被动。"
 
     /** 失败卡那一支的核心承诺：**不动用户的原文件**。 */
     const val SOURCE_UNTOUCHED = "你的原文件不会被删除。"
@@ -120,23 +121,32 @@ object DeleteText {
 /**
  * 确认框正文。**两支的话不一样，而且不许互换。**
  *
- * - [DeleteTarget.Book]：说清三件事 —— 副本会删、进度会丢、不可撤销 —— 再带上 spec 要求的
- *   那句卸载提示。
+ * - [DeleteTarget.Book]：说清四件事 —— 副本会删、进度会丢、不可撤销、原文件不动。
  * - [DeleteTarget.Failure]：**必须说明原文件不会被删**。这一支若沿用书籍那句话，用户读到的是
  *   "这本书的文件会从 InkSpace 里删掉"，而失败项的 `sourcePath` 指向的是**他自己的书** ——
  *   他会以为点下去就丢文件，于是永远不敢清掉那张卡，缺陷照旧。
  *   由 `theFailureMessagePromisesNotToTouchTheUsersOwnFile` 钉住。
  *
- * ⚠️ 失败项那一支**不带**卸载提示：它删的不是书，那句话在这里是不相干的。所以
- * `theBookDeletionMessageCarriesTheUninstallWarning` 与
- * `theFailureMessageDoesNotCarryTheUninstallWarning` 是**两条**用例 —— 只写前一条时，
- * "把卸载提示无条件拼到两支上"这个写法红不了。
+ * ## ⚠️ 撤回记录：曾经拼在书籍那一支尾巴上的「卸载应用会一并清除书库。」
+ *
+ * spec §3.5 原先**逐字要求**那一句，代码里也曾有 `DeleteText.UNINSTALL_WARNING` 常量与
+ * `theBookDeletionMessageCarriesTheUninstallWarning` /
+ * `theFailureMessageDoesNotCarryTheUninstallWarning` 两条断言钉着它。
+ *
+ * **用户在真机上看到确认框之后要求删掉它**，理由是：删**一本**书的时候提示"卸载会清空**整个**
+ * 书库"是不相干的恐吓 —— 用户此刻要判断的是"这一本删不删"，而卸载整个应用是另一件事、
+ * 另一个时刻。那句话只增加噪音，不帮任何决策。**用户的决定优先于 spec。**
+ * 撤回同时记进了 spec §3.5（保留原文 + 下方注明撤回，照 §7.2 的先例）。
+ *
+ * 那两条断言**没有整条消失**：确认文案剩下的承重内容（书名、"不可撤销"、"原文件不会被动"）
+ * 改由 `theBookDeletionMessageStatesTheConsequences` 与
+ * `theBookDeletionMessagePromisesNotToTouchTheUsersOwnFile` 钉住。
  */
 fun deleteConfirmMessage(target: DeleteTarget): String = when (target) {
     is DeleteTarget.Book ->
         // ⚠️ 面向用户的文案里**不要写 Markdown 记号**：Text 会把 ** 原样画出来。
         "《${target.displayName}》会从书库里移除，导入时复制的副本和阅读进度都会删掉，" +
-            "而且不可撤销。你设备上的原文件不会被动。${DeleteText.UNINSTALL_WARNING}"
+            "而且不可撤销。${DeleteText.ORIGINAL_UNTOUCHED}"
 
     is DeleteTarget.Failure ->
         "「${target.displayName}」这条导入失败记录会从书库里移除。" +
