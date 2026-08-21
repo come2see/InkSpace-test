@@ -69,11 +69,17 @@ class AppGraph private constructor(context: Context) {
     /**
      * 书库页的数据源。`titleOrder` 在这里注入 —— 那个参数**没有默认值**（Task 12 删了），
      * 所以这是唯一的注入点，漏掉它是编译错误。
+     *
+     * `progress` 同理（本轮加的，删除功能要它）：传的是**上面那个进程级唯一的**
+     * [progressRepository]，不是新建一个。新建一个会开出第二格待写值 —— 那正是本类
+     * KDoc 第二条列的症状，而删除路径要清的恰好是**阅读器在用的那一格**。
+     * 见 `ProgressRepository.forget` 的 KDoc。
      */
     val library = BookRepository(
         bookDao = db.bookDao(),
         failureDao = db.importFailureDao(),
         titleOrder = LibraryTitleOrder,
+        progress = progressRepository,
     )
 
     val storageAccess: StorageAccess = StorageAccess.real()

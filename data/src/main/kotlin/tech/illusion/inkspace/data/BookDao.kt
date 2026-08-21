@@ -138,4 +138,21 @@ interface BookDao {
      */
     @Query("SELECT IFNULL(SUM(sizeBytes), 0) FROM books")
     suspend fun totalSizeOnDisk(): Long
+
+    /**
+     * 删掉**一本**书的行。返回删掉的行数（0 = 这个 id 不在库里）。
+     *
+     * ### ⚠️ 为什么是**单本**而不是 `WHERE id IN (:ids)`
+     *
+     * 计划 D3 把「`IN` 写成无条件删」列为"本轮最危险的一个写错方式（一次点击清空书库）"。
+     * 单本签名让那个写错方式**在这一层就不可表达**：这条语句里没有集合，也就没有"集合退化成
+     * 全表"的可能。批删由 [BookRepository.delete] 逐本调用，而它必须逐本调用还有第二个理由
+     * ——计划 D4 要求"三本里第二本的文件删除失败 ⇒ 第一、三本仍被完整删除"，一条 `IN`
+     * 语句做不到跳过中间那一本。
+     *
+     * 仍然由 `deletingOneOfTwoBooksLeavesTheOtherIntact` 钉住"另一本还在"：把 `WHERE` 去掉
+     * （`DELETE FROM books`）会让它变红。
+     */
+    @Query("DELETE FROM books WHERE id = :id")
+    suspend fun deleteById(id: String): Int
 }

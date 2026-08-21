@@ -44,4 +44,20 @@ class FakeProgressDao : ProgressDao {
 
     override suspend fun byBook(bookId: String): ProgressEntity? =
         writes.lastOrNull { it.bookId == bookId }
+
+    /**
+     * 删掉这本书的进度。
+     *
+     * 因为 [byBook] 是"最后一次匹配的写入"，删除就得把该 bookId 的**全部**写入记录移掉 ——
+     * 只移最后一条会让 [byBook] 退回到上一条，那不是 SQL 的行为。
+     *
+     * 返回 1/0 而不是移掉的记录条数：真实 SQL 的 `DELETE … WHERE bookId = :bookId` 最多删掉
+     * **一行**（`bookId` 是主键），而 [writes] 里同一个 bookId 可能有好几条历史记录。
+     * 返回记录条数会让 `forget` 的返回值在假 DAO 上比真 DAO 大，那是假 DAO 说谎。
+     */
+    override suspend fun deleteByBook(bookId: String): Int {
+        val had = writes.any { it.bookId == bookId }
+        writes.removeAll { it.bookId == bookId }
+        return if (had) 1 else 0
+    }
 }

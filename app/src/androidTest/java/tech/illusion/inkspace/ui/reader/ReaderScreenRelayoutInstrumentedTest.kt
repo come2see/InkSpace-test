@@ -53,6 +53,13 @@ class ReaderScreenRelayoutInstrumentedTest {
 
         override suspend fun byBook(bookId: String): ProgressEntity? =
             stored?.takeIf { it.bookId == bookId }
+
+        /** 本文件不测删除；实现它只为满足接口。 */
+        override suspend fun deleteByBook(bookId: String): Int {
+            val had = stored?.bookId == bookId
+            if (had) stored = null
+            return if (had) 1 else 0
+        }
     }
 
     @Test

@@ -221,6 +221,14 @@ class ProgressRepositoryTest {
         override suspend fun byBook(bookId: String): ProgressEntity? =
             row.get()?.takeIf { it.bookId == bookId }
 
+        /** `yield()` 同 [upsert]：删除路径也要能在持锁期间被并发 flush 撞上。 */
+        override suspend fun deleteByBook(bookId: String): Int {
+            yield()
+            val had = row.get()?.bookId == bookId
+            if (had) row.set(null)
+            return if (had) 1 else 0
+        }
+
         fun last(): ProgressEntity? = row.get()
     }
 
@@ -398,4 +406,89 @@ class ProgressRepositoryTest {
             assertEquals(listOf("book-b"), dao.writes.map { it.bookId })
             assertNull("book-a 的进度确实丢了", repo.load("book-a"))
         }
+
+    // ── forget：删除路径要清的那一格 ─────────────────────────────────────────────
+
+    @Test
+    fun `forget drops the pending slot so a later flush writes nothing`() = runTest {
+        val dao = FakeProgressDao()
+        val repo = ProgressRepository(dao)
+
+        repo.record(bookId, Anchor(5, 12), 0.4f)
+        repo.forget(setOf(bookId))
+        repo.flush()
+
+        assertEquals(emptyList<String>(), dao.writes.map { it.bookId })
+    }
+
+    @Test
+    fun `forget only drops the pending slot when it belongs to one of the deleted books`() =
+        runTest {
+            val dao = FakeProgressDao()
+            val repo = ProgressRepository(dao)
+
+            repo.record("reading", Anchor(3, 9), 0.6f)
+            repo.forget(setOf("deleted"))
+            repo.flush()
+
+            // 无条件 pending.set(null) 会让这条红：正在读的那本位置被删除操作抹掉。
+            assertEquals(listOf("reading"), dao.writes.map { it.bookId })
+            assertEquals(Anchor(3, 9), repo.load("reading"))
+        }
+
+    @Test
+    fun `forget reports how many progress rows it removed`() = runTest {
+        val dao = FakeProgressDao()
+        dao.writes += ProgressEntity("has-progress", 1, 1, 0.1f, 1L)
+        val repo = ProgressRepository(dao)
+
+        // 两个 id，只有一个有进度行 ⇒ 1，不是 2、也不是 0。
+        assertEquals(1, repo.forget(setOf("has-progress", "never-read")))
+    }
+
+    /**
+     * ★ [ProgressRepository.forget] 与 [ProgressRepository.flush] **互斥**，所以一次并发
+     * flush 不可能把已删的进度写回去。
+     *
+     * ### 这条为什么用有界压力而不是确定性时序
+     *
+     * 要复现的窗口是"`forget` 已经删了行、flush 又把它 upsert 回来"，而它只在两者**交错**
+     * 时出现。虚拟时间里的 `runTest` 排不出真实抢占，所以同上面那条统计网的形状：
+     * [Dispatchers.Default] 上真跑 N 轮。判据是**每一轮结束后库里都不许有那本书的行**。
+     *
+     * ### ⚠️ 灵敏度（如实记，不要引用成"必红"）
+     *
+     * 把 `forget` 的 `mutex.withLock` 去掉（换成 `run { … }`）之后，本机（12 核）实测
+     * **5 次运行里 5 次转红**，失败消息形如
+     * `第 4 轮：删完之后 progress 里还有 book-a 的行 expected null, but was:<ProgressEntity(bookId=book-a, …)>`
+     * （命中的轮次每次不同：实测 4 / 294 / 19 / 18 / 243，所以别把轮次当稳定量）。
+     *
+     * `ConcurrentFakeDao` 的 `upsert` / `deleteByBook` 里各有一个 `yield()` 把窗口撑开。
+     * ⚠️ **它们是承重的，但不是"缺了就完全测不到"** —— 实测把两个 `yield()` 都去掉、
+     * 破坏仍在，5 次运行里 **2 次**转红（3 次假绿）。所以：
+     * - 引用本条时写"5/5 与 2/5"，**不要**写成"必红"，也不要写成"没有 yield 就 0 次"
+     *   （我先写成了 0 次，实测证伪，如实改）；
+     * - 谁将来动这个夹具，请连带复算这两个比例。
+     */
+    @Test
+    fun `a flush racing a delete never resurrects the deleted books progress`() {
+        val rounds = 500
+        runBlocking(Dispatchers.Default) {
+            val dao = ConcurrentFakeDao()
+            val repo = ProgressRepository(dao)
+            repeat(rounds) { round ->
+                repo.record(bookId, Anchor(round, round), 0.5f)
+                val flusher = launch { repo.flush() }
+                val deleter = launch { repo.forget(setOf(bookId)) }
+                joinAll(flusher, deleter)
+                // 收尾：待写值若还在（flush 抢在 forget 之前跑完、之后没人再 record），
+                // 它已经被 forget 丢掉了，所以这一次 flush 必须什么都不写。
+                repo.flush()
+                assertNull(
+                    "第 $round 轮：删完之后 progress 里还有 $bookId 的行",
+                    dao.byBook(bookId),
+                )
+            }
+        }
+    }
 }
