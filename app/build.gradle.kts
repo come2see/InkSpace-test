@@ -28,7 +28,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "tech.illusion.inkspace"
+        applicationId = "com.come2see.vibelab.inkspace"
         minSdk = 35
         targetSdk = 35
         versionCode = 1
