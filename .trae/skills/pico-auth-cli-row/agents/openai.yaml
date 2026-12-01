@@ -1,0 +1,4 @@
+interface:
+  display_name: "pico-auth-cli-row"
+  short_description: "Safely manage the local PICO login state"
+  default_prompt: "Use $pico-auth-cli-row to sign in, inspect status or cached user information, refresh credentials, or sign out while handling JSON output and exit codes safely."

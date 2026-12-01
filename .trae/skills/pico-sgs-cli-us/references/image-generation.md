@@ -1,0 +1,135 @@
+# Image generation
+
+Use the tool-selection rules in [SKILL.md](../SKILL.md). This reference covers reference preparation,
+command options, and result handling for `image_generate`. For task queries and downloads, use
+[execution-and-results.md](execution-and-results.md).
+
+## Prepare references
+
+1. Identify the intended subject and the role of any supplied image. Check completeness, main
+   structure, background interference, occlusion, and strong shadows. Reuse suitable images; a
+   complex background alone is not a failure.
+2. If the user requests a faithful image-to-image result, preserve identity, shape, colours, and
+   requested text or logos. If the reference needs a change, edit with a reference-capable native
+   tool or the user's chosen tool, then show the result for approval. Complete occluded parts only
+   when the user authorizes that change. Clarify ambiguous targets first.
+3. Recheck the reference. For independent batch assets, prepare separate, consistently styled
+   references; do not feed a multi-object collage as one asset. Avoid needless regeneration of
+   suitable images.
+
+Default prompt for a clean product-style result:
+
+> [Subject and user requirements], simple background, complete and clear subject, minimal occlusion, even lighting, no shadows needed, and a view that reveals the main structure.
+
+Explicit text, logos, backgrounds, and composition take priority. For lettering, specify exact text
+and clear letterforms. Example: a requested shop sign must retain its lettering; the clean-background
+default does not remove it.
+
+## Reference approval
+
+Ask for approval in ordinary language, without naming or citing the Skill. Example: “Does this
+reference work for the image you want? Once confirmed, I will generate it.” Avoid: “According to the
+pico-sgs-cli-us requirements...” or quoting “wait for explicit confirmation”.
+
+| Situation | Action |
+| --- | --- |
+| Image-to-image with a newly prepared reference | Show it and wait for explicit confirmation; silence or timeout is not approval |
+| User requests revisions | Revise and show again for confirmation |
+| Explicit waiver | Skip initial confirmation within the authorized scope |
+| Text-to-image only | No reference approval is required |
+| Ambiguous goal or material change | Clarify or obtain confirmation before proceeding |
+
+Automatic cleanup does not approve new or materially changed content. Passed checks allow
+generation without a second confirmation; ask only for ambiguous goals or material changes to
+approved content.
+
+## Inputs and mode
+
+`image_generate` always requires `--prompt`. The CLI selects the mode from reference inputs:
+
+| Reference images | Mode |
+| --- | --- |
+| None | Text-to-image |
+| One or more repeated `--image '<path\|url\|uri>'` values | Image-to-image |
+
+Reference inputs may be HTTP(S) URLs, ImageX URIs, or existing regular local files. Local files are
+uploaded automatically. One invocation must not mix public URLs with URI/local-file inputs. URI and
+local files may be mixed, and their original order must be preserved.
+
+When the user supplies an invalid mixture, ask them to choose one input family instead of dropping
+or converting references. Do not upload files manually or call ImageX outside the CLI.
+
+## Options and command
+
+Use only options supplied or clearly requested by the user:
+
+| Option | Accepted values and behavior |
+| --- | --- |
+| `--model` | `seedream-5-pro`; this is the current default |
+| `--size` | `1K`, `1.5K`, `2K`, or custom `WIDTHxHEIGHT`; omitted means `2K` |
+| `--output-format` | `png` or `jpeg` |
+| `--background` | `opaque` or `transparent` |
+| `--watermark` / `--no-watermark` | Mutually exclusive explicit watermark choice |
+
+The current `seedream-5-pro` model accepts at most 10 reference images. Preset sizes are `1K`,
+`1.5K`, and `2K`. Custom size must contain 921600 to 4624220 total pixels with an aspect ratio from
+1:16 through 16:1. After trimming surrounding whitespace, the prompt must contain 1 to 2000
+characters.
+
+Output defaults are `jpeg` and `opaque`. SGS controls the watermark default when both flags are omitted; the CLI does not set a
+default boolean. Use `--watermark` / `--no-watermark` for an explicit choice. Transparent output
+preserves existing transparency rather than removing an opaque background. It requires exactly
+one reference image containing a valid PNG with at least one transparent pixel, plus PNG output;
+when the format is omitted, SGS selects PNG. The CLI checks local files before upload; SGS
+validates URL and ImageX URI inputs. Generation and credit estimation reject more than 10
+reference images before authentication or uploading.
+
+Never pass these recognized compatibility options; the CLI rejects them before authentication or
+task creation:
+
+- `--layer-decomposition` / `--no-layer-decomposition`: SGS disables layer decomposition.
+- `--sequential-mode disabled|auto` / `--max-images <n>`: no sequential-image model is available.
+- `--extra <json>`: SGS does not consume this compatibility field.
+
+Start with:
+
+```bash
+pico-sgs-cli-us image_generate --prompt '<text>' --json
+```
+
+For ordered references:
+
+```bash
+pico-sgs-cli-us image_generate --prompt '<text>' \
+  --image '<first-path|url|uri>' --image '<second-path|url|uri>' --json
+```
+
+Add `--wait` only when the user asks to wait for terminal status:
+
+```bash
+pico-sgs-cli-us image_generate --prompt '<text>' \
+  --wait --timeout '<positive-duration>' --json
+```
+
+The duration requires `ms`, `s`, or `m`, defaults to `5m`, and is valid only with `--wait`.
+Waiting does not download generated images.
+
+If layer decomposition or sequential generation is the core requirement, explain its current
+unavailability and do not submit a generation command.
+
+## Interpret the result
+
+On exit `0`, require `ok: true`, `data.task_id`, and a normalized `data.status`. Without `--wait`,
+return the expected `pending` status. With `--wait`, terminal success returns `succeeded`; a wait
+timeout exits `6` and preserves the task ID plus the last known status when available.
+
+The result intentionally omits image URLs. For later status checks or download, use the task
+results reference with `--type image`.
+
+Never automatically retry `image_generate`. `SUBMISSION_OUTCOME_UNKNOWN` / exit `1` means the
+service may already have created the task, so warn against resubmission. On other failures, report
+the safe JSON error from stderr without inventing task data or rewriting server-owned validation.
+
+When a `--wait` error contains `data.task_id`, the task was created and may still consume credits or
+finish successfully. Return the task ID and last known status, do not run `image_generate` again,
+and tell the user to wait before querying the same ID with `get_task --type image`.

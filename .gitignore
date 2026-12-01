@@ -40,3 +40,4 @@ google-services.json
 
 # 宿主 agent 工作区（含 git worktree，体积大且与项目无关）
 .claude/
+.vibelab/

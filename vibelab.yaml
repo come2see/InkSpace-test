@@ -1,0 +1,35 @@
+app:
+  id: "7714165350664830989"
+  name: InkSpace
+  slogan: PICO 空间电子书阅读器 · 本地导入 · 自动续读 · 全程离线
+  description: |-
+    InkSpace 是一款为 PICO OS 6 打造的空间电子书阅读器。戴上头显，把一本摊开的书悬浮在你最舒服的距离，在安静、沉浸的空间里专注阅读。
+    ・本地导入：从设备存储选择 TXT 电子书，自动识别 GBK/GB18030/UTF-8 等编码，智能切分章节。
+    ・空间排版：针对悬浮窗口优化的分页与断行，左右热区轻点翻页，阅读位置与全书进度自动保存，下次打开直接续读。
+    ・全程离线：不注册账号、不申请网络权限、不收集任何数据，所有内容只留在你的设备里。
+    ・舒适阅读：暖色调界面，可自由摆放、缩放的悬浮书页，长时间阅读更放松。
+    适合希望在头显里安静读书、注重隐私与专注体验的你。
+  tags:
+    - vibelab_server_vibe_app_tag_productivity
+  category: application
+  icon: release-assets/icon.png
+  landscape: release-assets/landscape.jpg
+  detail_images:
+    - release-assets/detail-1.jpg
+    - release-assets/detail-2.jpg
+    - release-assets/detail-3.jpg
+    - release-assets/detail-4.jpg
+  videos: []
+version:
+  name: "0.1"
+  notes: 首个公开版本。支持本地 TXT 导入与编码自动识别、章节智能切分、空间分页与左右热区翻页、阅读进度自动保存与续读；全程离线，无账号、无网络权限、无数据收集。
+build:
+  repo_url: https://github.com/come2see/InkSpace-test
+  repo_visibility: public
+  tech_stack: android_spatial
+  ai_tool: Trae CLI
+  ai_model: doubao-pro-4k
+  features:
+    - hand_tracking
+    - controller_support
+  teammates: []
